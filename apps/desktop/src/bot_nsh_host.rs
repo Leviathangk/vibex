@@ -26,9 +26,10 @@ use vibex_bot_ui::{
     BotDocTarget, BotFavoriteRuntimeModel, BotFilePreviewSnapshot, BotIdleCandidate, BotMainRoot,
     BotMentionSessionChoice, BotPredictedInput, BotProjectChoice, BotRoomStreamingReply,
     BotRoutinePreset, BotRuntimeHealthTone, BotRuntimeSectionSnapshot, BotSidebarGroup,
-    BotSidebarMultiInstanceMode, BotSidebarRoot, BotSpaceAppearance, BotSpaceBridge,
-    BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot, BotSpaceThemePalette, BotSpaceViewTarget,
-    BotUiSurfaceSnapshotState, BotWorkspaceChoice, BotWorkspaceFileItem, ThemeRgba,
+    BotSidebarMultiInstanceMode, BotSidebarRoot, BotSidebarSort, BotSpaceAppearance,
+    BotSpaceBridge, BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot, BotSpaceThemePalette,
+    BotSpaceViewTarget, BotTopicSort, BotUiSurfaceSnapshotState, BotWorkspaceChoice,
+    BotWorkspaceFileItem, ThemeRgba,
 };
 use vibex_core::{
     AgentId, AgentSession, AgentSessionRuntimeSelectionState, AgentSessionState, BotAvatar,
@@ -48,6 +49,40 @@ use super::{
 
 fn current_bot_locale() -> BotSpaceLocale {
     BotSpaceLocale::from_shared(crate::locale::shared_locale())
+}
+
+fn bot_sidebar_sort_from_model(mode: vibex_desktop_model::BotSidebarSortMode) -> BotSidebarSort {
+    match mode {
+        vibex_desktop_model::BotSidebarSortMode::Created => BotSidebarSort::Created,
+        vibex_desktop_model::BotSidebarSortMode::Manual => BotSidebarSort::Manual,
+        vibex_desktop_model::BotSidebarSortMode::Name => BotSidebarSort::Name,
+        vibex_desktop_model::BotSidebarSortMode::Updated => BotSidebarSort::Updated,
+    }
+}
+
+fn bot_sidebar_sort_to_model(sort: BotSidebarSort) -> vibex_desktop_model::BotSidebarSortMode {
+    match sort {
+        BotSidebarSort::Created => vibex_desktop_model::BotSidebarSortMode::Created,
+        BotSidebarSort::Manual => vibex_desktop_model::BotSidebarSortMode::Manual,
+        BotSidebarSort::Name => vibex_desktop_model::BotSidebarSortMode::Name,
+        BotSidebarSort::Updated => vibex_desktop_model::BotSidebarSortMode::Updated,
+    }
+}
+
+fn bot_topic_sort_from_model(mode: vibex_desktop_model::BotTopicSortMode) -> BotTopicSort {
+    match mode {
+        vibex_desktop_model::BotTopicSortMode::Created => BotTopicSort::Created,
+        vibex_desktop_model::BotTopicSortMode::Updated => BotTopicSort::Updated,
+        vibex_desktop_model::BotTopicSortMode::Name => BotTopicSort::Name,
+    }
+}
+
+fn bot_topic_sort_to_model(sort: BotTopicSort) -> vibex_desktop_model::BotTopicSortMode {
+    match sort {
+        BotTopicSort::Created => vibex_desktop_model::BotTopicSortMode::Created,
+        BotTopicSort::Updated => vibex_desktop_model::BotTopicSortMode::Updated,
+        BotTopicSort::Name => vibex_desktop_model::BotTopicSortMode::Name,
+    }
 }
 
 enum DirectNativeSteerOutcome {
@@ -778,6 +813,7 @@ impl VibexWorkbench {
             || self.conversation_find_open
             || self.onboarding.open
             || self.attachment_image_preview.is_some()
+            || self.pasted_text_preview.is_some()
             || self.bot_shell.nsh_idle_review_open
             || window.has_active_dialog(cx)
             || window.has_active_sheet(cx)
@@ -883,6 +919,8 @@ impl VibexWorkbench {
             content_max_width_px,
             command_enter_to_send,
             message_reactions_enabled: self.ui_state.message_reactions.enabled,
+            intelligent_ui_mode: self.ui_state.session.intelligent_ui_mode,
+            inline_code_highlight_enabled: self.ui_state.session.inline_code_highlight_enabled,
         }
     }
 
@@ -908,6 +946,13 @@ impl VibexWorkbench {
             .ui_state
             .bot_sidebar
             .state_for(self.ui_state.sidebar.active_authority());
+        let sort_mode = bot_sidebar_sort_from_model(self.ui_state.bot_sidebar.sort_mode);
+        let topic_sort_mode = bot_topic_sort_from_model(self.ui_state.bot_sidebar.topic_sort_mode);
+        let bot_order: Vec<BotId> = active_bot_sidebar
+            .bot_order
+            .iter()
+            .filter_map(|bid| BotId::parse(bid).ok())
+            .collect();
         let pinned_keys = active_bot_sidebar.pinned_keys;
         let custom_groups: Vec<BotSidebarGroup> = active_bot_sidebar
             .groups
@@ -1236,6 +1281,7 @@ impl VibexWorkbench {
                     .map(|count| u32::try_from(count).unwrap_or(u32::MAX))
                     .unwrap_or(0);
             }
+            vibex_bot_ui::sidebar::sort_bot_topics(&mut topics, &bot.name, locale, topic_sort_mode);
             bot_topics.insert(bot.id.clone(), topics);
         }
 
@@ -1423,6 +1469,9 @@ impl VibexWorkbench {
             export_notice: self.bot_shell.export_notice.clone(),
             statuses,
             rooms: self.bot_shell.bot_rooms.clone(),
+            sort_mode,
+            topic_sort_mode,
+            bot_order,
             pinned_keys,
             custom_groups,
             bot_group_assignments,
@@ -1507,6 +1556,12 @@ impl VibexWorkbench {
             bot_peer_link_overrides: self.bot_shell.selected_peer_link_overrides.clone(),
             room_shared_items: self.bot_shell.selected_room_shared_items.clone(),
             colleague_link_dialog: self.bot_shell.colleague_link_dialog.clone(),
+            cloud_assistant_connectors: self.bot_shell.cloud_assistant_connectors.clone(),
+            cloud_assistant_accounts: self.bot_shell.cloud_assistant_accounts.clone(),
+            cloud_assistant_conversations: self.bot_shell.cloud_assistant_conversations.clone(),
+            cloud_assistant_handoffs: self.bot_shell.cloud_assistant_handoffs.clone(),
+            cloud_assistant_grants: self.bot_shell.cloud_assistant_grants.clone(),
+            cloud_assistant_dialog: self.bot_shell.cloud_assistant_dialog.clone(),
             peer_direct_messages: self.bot_shell.peer_direct_messages.clone(),
             peer_direct_sending: self.bot_shell.peer_direct_sending,
             inbound_peer_links: self.bot_shell.inbound_peer_links.clone(),
@@ -1640,6 +1695,11 @@ impl VibexWorkbench {
                 .into_iter()
                 .filter_map(|(bid, tag)| BotId::parse(bid).ok().map(|id| (id, tag)))
                 .collect();
+            let sec_bot_order: Vec<BotId> = sec_bot_sidebar
+                .bot_order
+                .into_iter()
+                .filter_map(|bid| BotId::parse(bid).ok())
+                .collect();
             sections.push(BotRuntimeSectionSnapshot {
                 runtime_id: sec.runtime_id,
                 display_name: sec.display_name,
@@ -1664,6 +1724,7 @@ impl VibexWorkbench {
                 custom_groups: sec_custom_groups,
                 bot_group_assignments: sec_bot_group_assignments,
                 bot_tags: sec_bot_tags,
+                bot_order: sec_bot_order,
             });
         }
 
@@ -1982,6 +2043,19 @@ impl VibexWorkbench {
             }
             BotSpaceCommand::AssignBotGroup { bot_id, group_id } => {
                 self.assign_bot_sidebar_group(bot_id, group_id, cx);
+            }
+            BotSpaceCommand::SetBotSidebarSort(sort) => {
+                self.set_bot_sidebar_sort_mode(bot_sidebar_sort_to_model(sort), cx);
+            }
+            BotSpaceCommand::SetBotTopicSort(sort) => {
+                self.set_bot_topic_sort_mode(bot_topic_sort_to_model(sort), cx);
+            }
+            BotSpaceCommand::ReorderBots {
+                bot_order,
+                moved_bot_ids,
+                target_group_id,
+            } => {
+                self.reorder_bot_sidebar_bots(bot_order, moved_bot_ids, target_group_id, cx);
             }
             BotSpaceCommand::SetBotTag { bot_id, tag } => {
                 self.set_bot_sidebar_tag(bot_id, tag, cx);
@@ -2738,6 +2812,81 @@ impl VibexWorkbench {
             BotSpaceCommand::DeleteBotRoomSharedItem { room_id, item_id } => {
                 self.delete_bot_room_shared_item_from_nsh(room_id, item_id, cx);
             }
+            BotSpaceCommand::OpenCloudAssistantDialog {
+                reconnect_account_id,
+                connector_id,
+            } => {
+                self.bot_shell.cloud_assistant_dialog.open = true;
+                self.bot_shell.cloud_assistant_dialog.reconnect_account_id = reconnect_account_id;
+                self.bot_shell.cloud_assistant_dialog.selected_connector_id = connector_id;
+                self.bot_shell.cloud_assistant_dialog.busy = false;
+                self.bot_shell.cloud_assistant_dialog.error = None;
+                self.refresh_cloud_assistant_catalog(cx);
+                cx.notify();
+            }
+            BotSpaceCommand::SelectCloudAssistantConnector(connector_id) => {
+                self.bot_shell.cloud_assistant_dialog.selected_connector_id = Some(connector_id);
+                self.bot_shell.cloud_assistant_dialog.error = None;
+                cx.notify();
+            }
+            BotSpaceCommand::OpenPluginsConnectors { plugin_id } => {
+                self.open_management(cx);
+                self.management_view.update(cx, |mgmt, cx| {
+                    mgmt.open_plugin_connectors(plugin_id, cx);
+                });
+            }
+            BotSpaceCommand::StartPluginOAuthForConnector { plugin_id } => {
+                self.management_view.update(cx, |mgmt, cx| {
+                    mgmt.start_plugin_oauth_for_connector(plugin_id, cx);
+                });
+            }
+            BotSpaceCommand::CloseCloudAssistantDialog => {
+                self.bot_shell.cloud_assistant_dialog.open = false;
+                self.bot_shell.cloud_assistant_dialog.reconnect_account_id = None;
+                self.bot_shell.cloud_assistant_dialog.selected_connector_id = None;
+                self.bot_shell.cloud_assistant_dialog.busy = false;
+                self.bot_shell.cloud_assistant_dialog.error = None;
+                cx.notify();
+            }
+            BotSpaceCommand::ConnectCloudAssistant(request) => {
+                self.connect_cloud_assistant_from_nsh(request, cx);
+            }
+            BotSpaceCommand::ReconnectCloudAssistant(request) => {
+                self.reconnect_cloud_assistant_from_nsh(request, cx);
+            }
+            BotSpaceCommand::DisconnectCloudAssistant { account_id } => {
+                self.disconnect_cloud_assistant_from_nsh(account_id, cx);
+            }
+            BotSpaceCommand::UpdateCloudAssistantAccount(request) => {
+                self.update_cloud_assistant_account_from_nsh(request, cx);
+            }
+            BotSpaceCommand::RefreshCloudAssistantConversations { account_id } => {
+                self.refresh_cloud_assistant_conversations_from_nsh(account_id, cx);
+            }
+            BotSpaceCommand::OpenCloudAssistantConversation(request) => {
+                self.open_cloud_assistant_conversation_from_nsh(request, cx);
+            }
+            BotSpaceCommand::RetryCloudAssistantSync { account_id } => {
+                self.retry_cloud_assistant_sync_from_nsh(account_id, cx);
+            }
+            BotSpaceCommand::CancelCloudAssistantTurn {
+                account_id,
+                session_id,
+            } => {
+                self.cancel_cloud_assistant_turn_from_nsh(account_id, session_id, cx);
+            }
+            BotSpaceCommand::ResolveCloudAssistantApproval(request) => {
+                self.resolve_cloud_assistant_approval_from_nsh(request, cx);
+            }
+            BotSpaceCommand::ResolveCloudAssistantHandoffConsent(request) => {
+                self.resolve_cloud_assistant_handoff_consent_from_nsh(request, cx);
+            }
+            BotSpaceCommand::CancelCloudAssistantHandoff { handoff_id } => {
+                self.cancel_cloud_assistant_handoff_from_nsh(handoff_id, cx);
+            }
+            BotSpaceCommand::UpdateCloudAssistantHandoffGrant(request) => {
+                self.update_cloud_assistant_handoff_grant_from_nsh(request, cx);
+            }
             BotSpaceCommand::HandOverWorkspace {
                 bot_id,
                 workspace_id,
@@ -3382,6 +3531,28 @@ impl VibexWorkbench {
         }
     }
 
+    fn stage_bot_composer_pasted_text(&mut self, scope_key: &str, text: &str) -> bool {
+        let Ok(path) = self.persist_composer_pasted_text(text) else {
+            return false;
+        };
+        self.pasted_text_preview_cache.insert_for_path(&path, text);
+        let label =
+            crate::pasted_text_preview::pasted_text_attachment_label(text, self.resolved_locale());
+        let uri = Some(format!("file://{}", path.display()));
+        let entry = self
+            .bot_shell
+            .composer_attachments
+            .entry(scope_key.to_string())
+            .or_default();
+        entry.push(MessageAttachment {
+            label,
+            mime_type: Some(vibex_core::PASTED_TEXT_ATTACHMENT_MIME_TYPE.to_string()),
+            uri,
+            inline_text_offset: None,
+        });
+        true
+    }
+
     fn paste_bot_composer_clipboard(&mut self, scope_key: &str, cx: &mut Context<Self>) -> bool {
         let Some(clipboard) = cx.read_from_clipboard() else {
             return false;
@@ -3398,15 +3569,23 @@ impl VibexWorkbench {
                     }
                 }
                 ClipboardEntry::String(string) => {
+                    let mut captured_image = false;
                     if let Some((format, bytes)) = super::decode_html_data_image(&string.text) {
-                        captured |= self
+                        captured_image |= self
                             .stage_bot_composer_image(scope_key, &Image::from_bytes(format, bytes));
                     }
                     if let Some(meta) = string.metadata.as_deref()
                         && let Some((format, bytes)) = super::decode_html_data_image(meta)
                     {
-                        captured |= self
+                        captured_image |= self
                             .stage_bot_composer_image(scope_key, &Image::from_bytes(format, bytes));
+                    }
+                    if captured_image {
+                        captured = true;
+                        continue;
+                    }
+                    if crate::pasted_text_preview::should_collapse_pasted_text(&string.text) {
+                        captured |= self.stage_bot_composer_pasted_text(scope_key, &string.text);
                     }
                 }
             }
@@ -3440,6 +3619,10 @@ impl VibexWorkbench {
     }
 
     fn preview_bot_attachment(&mut self, att: MessageAttachment, cx: &mut Context<Self>) {
+        if vibex_core::is_pasted_text_attachment(&att) {
+            self.open_message_pasted_text_preview(att, None, cx);
+            return;
+        }
         if vibex_ui::inline_token::attachment_is_image(&att) {
             self.open_message_attachment_preview_without_window(att, cx);
             return;
@@ -3480,6 +3663,10 @@ impl VibexWorkbench {
         else {
             return;
         };
+        if vibex_core::is_pasted_text_attachment(&att) {
+            self.open_bot_composer_pasted_text_preview(scope_key.to_string(), index, att, cx);
+            return;
+        }
         self.preview_bot_attachment(att, cx);
     }
 
@@ -3519,6 +3706,18 @@ impl VibexWorkbench {
         if let (Some(backend), Some(sid)) = (self.backend.clone(), target_sid) {
             if self.view_session_id.as_ref() == Some(&sid) {
                 self.agent_turn_pending = false;
+            }
+            if let Some(account_id) = self
+                .bot_shell
+                .bots
+                .iter()
+                .find(|b| {
+                    b.id == bot_id && b.backing_kind == vibex_core::BotBackingKind::CloudAssistant
+                })
+                .and_then(|b| b.cloud_assistant_account_id.clone())
+            {
+                self.cancel_cloud_assistant_turn_from_nsh(account_id, Some(sid), cx);
+                return;
             }
             let bid = bot_id.clone();
             let runner = gpui_tokio::Tokio::spawn(cx, async move {
@@ -4974,7 +5173,12 @@ impl VibexWorkbench {
             tile_color,
             revision,
         };
-        let execution_policy = if delegate_code_work {
+        let is_cloud_assistant = current_bot
+            .as_ref()
+            .is_some_and(|b| b.backing_kind == vibex_core::BotBackingKind::CloudAssistant);
+        let execution_policy = if is_cloud_assistant {
+            None
+        } else if delegate_code_work {
             Some(BotExecutionPolicy::DelegateCodeWork)
         } else {
             current_bot
@@ -4990,10 +5194,10 @@ impl VibexWorkbench {
             name: Some(trimmed_name),
             description: Some(description.trim().to_string()),
             avatar: Some(avatar),
-            reply_style: Some(reply_style),
+            reply_style: (!is_cloud_assistant).then_some(reply_style),
             soul: None,
             default_runtime: None,
-            autonomy_preset: Some(autonomy_preset),
+            autonomy_preset: (!is_cloud_assistant).then_some(autonomy_preset),
             execution_policy,
             allowed_project_ids: None,
             skill_project_ids: None,
@@ -6584,6 +6788,387 @@ impl VibexWorkbench {
                 cx.notify();
             });
         }));
+    }
+
+    fn connect_cloud_assistant_from_nsh(
+        &mut self,
+        request: vibex_core::CloudAssistantConnectRequest,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        self.bot_shell.cloud_assistant_dialog.busy = true;
+        self.bot_shell.cloud_assistant_dialog.error = None;
+        cx.notify();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend.bot().connect_cloud_assistant(request).await
+        });
+        self.bot_shell.cloud_assistant_task = Some(cx.spawn(async move |this, cx| {
+            let outcome = runner.await;
+            let _ = this.update(cx, |this, cx| {
+                this.bot_shell.cloud_assistant_dialog.busy = false;
+                match outcome {
+                    Ok(Ok(res)) => {
+                        this.bot_shell.cloud_assistant_dialog.open = false;
+                        this.bot_shell.cloud_assistant_dialog.reconnect_account_id = None;
+                        this.bot_shell.cloud_assistant_dialog.error = None;
+                        this.refresh_cloud_assistant_catalog(cx);
+                        this.schedule_bot_event_refresh(true, cx);
+                        this.select_bot_space_bot(res.bot.id, cx);
+                    }
+                    Ok(Err(err)) => {
+                        this.bot_shell.cloud_assistant_dialog.error = Some(err.message);
+                    }
+                    Err(_) => {
+                        this.bot_shell.cloud_assistant_dialog.error =
+                            Some("Failed to connect Cloud Assistant".to_string());
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn reconnect_cloud_assistant_from_nsh(
+        &mut self,
+        request: vibex_core::CloudAssistantReconnectRequest,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        self.bot_shell.cloud_assistant_dialog.busy = true;
+        self.bot_shell.cloud_assistant_dialog.error = None;
+        cx.notify();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend.bot().reconnect_cloud_assistant(request).await
+        });
+        self.bot_shell.cloud_assistant_task = Some(cx.spawn(async move |this, cx| {
+            let outcome = runner.await;
+            let _ = this.update(cx, |this, cx| {
+                this.bot_shell.cloud_assistant_dialog.busy = false;
+                match outcome {
+                    Ok(Ok(_)) => {
+                        this.bot_shell.cloud_assistant_dialog.open = false;
+                        this.bot_shell.cloud_assistant_dialog.reconnect_account_id = None;
+                        this.bot_shell.cloud_assistant_dialog.error = None;
+                        this.refresh_cloud_assistant_catalog(cx);
+                        this.schedule_bot_event_refresh(true, cx);
+                    }
+                    Ok(Err(err)) => {
+                        this.bot_shell.cloud_assistant_dialog.error = Some(err.message);
+                    }
+                    Err(_) => {
+                        this.bot_shell.cloud_assistant_dialog.error =
+                            Some("Failed to reconnect Cloud Assistant".to_string());
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn disconnect_cloud_assistant_from_nsh(
+        &mut self,
+        account_id: vibex_core::CloudAssistantAccountId,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend.bot().disconnect_cloud_assistant(account_id).await
+        });
+        cx.spawn(async move |this, cx| {
+            let outcome = runner.await;
+            let _ = this.update(cx, |this, cx| {
+                match outcome {
+                    Ok(Ok(_)) => {
+                        this.refresh_cloud_assistant_catalog(cx);
+                        this.schedule_bot_event_refresh(true, cx);
+                    }
+                    Ok(Err(err)) => this.bot_shell.set_action_error(err.message),
+                    Err(_) => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn update_cloud_assistant_account_from_nsh(
+        &mut self,
+        request: vibex_core::CloudAssistantAccountUpdateRequest,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend.bot().update_cloud_assistant_account(request).await
+        });
+        cx.spawn(async move |this, cx| {
+            let outcome = runner.await;
+            let _ = this.update(cx, |this, cx| {
+                match outcome {
+                    Ok(Ok(_)) => {
+                        this.refresh_cloud_assistant_catalog(cx);
+                        this.schedule_bot_event_refresh(true, cx);
+                    }
+                    Ok(Err(err)) => this.bot_shell.set_action_error(err.message),
+                    Err(_) => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn refresh_cloud_assistant_conversations_from_nsh(
+        &mut self,
+        account_id: vibex_core::CloudAssistantAccountId,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let acc = account_id.clone();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend
+                .bot()
+                .list_cloud_assistant_conversations(account_id)
+                .await
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(convs)) = runner.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.bot_shell
+                        .cloud_assistant_conversations
+                        .insert(acc, convs);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn open_cloud_assistant_conversation_from_nsh(
+        &mut self,
+        request: vibex_core::CloudAssistantOpenConversationRequest,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let target_acc = request.account_id.clone();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend
+                .bot()
+                .open_cloud_assistant_conversation(request)
+                .await
+        });
+        cx.spawn(async move |this, cx| {
+            let outcome = runner.await;
+            let _ = this.update(cx, |this, cx| {
+                match outcome {
+                    Ok(Ok(opened)) => {
+                        let bot_id = this
+                            .bot_shell
+                            .cloud_assistant_accounts
+                            .iter()
+                            .find(|a| a.account_id == target_acc)
+                            .map(|a| a.bot_id.clone());
+                        if let Some(bot_id) = bot_id {
+                            this.select_bot_space_topic(bot_id, opened.session.id, cx);
+                        }
+                        this.refresh_cloud_assistant_catalog(cx);
+                    }
+                    Ok(Err(err)) => this.bot_shell.set_action_error(err.message),
+                    Err(_) => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn retry_cloud_assistant_sync_from_nsh(
+        &mut self,
+        account_id: vibex_core::CloudAssistantAccountId,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend.bot().retry_cloud_assistant_sync(account_id).await
+        });
+        cx.spawn(async move |this, cx| {
+            let outcome = runner.await;
+            let _ = this.update(cx, |this, cx| {
+                match outcome {
+                    Ok(Ok(_)) => {
+                        this.refresh_cloud_assistant_catalog(cx);
+                        this.schedule_bot_event_refresh(true, cx);
+                    }
+                    Ok(Err(err)) => this.bot_shell.set_action_error(err.message),
+                    Err(_) => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn cancel_cloud_assistant_turn_from_nsh(
+        &mut self,
+        account_id: vibex_core::CloudAssistantAccountId,
+        session_id: Option<VibexSessionId>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend
+                .bot()
+                .cancel_cloud_assistant_turn(account_id, session_id)
+                .await
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Err(err)) = runner.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.bot_shell.set_action_error(err.message);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn resolve_cloud_assistant_approval_from_nsh(
+        &mut self,
+        request: vibex_core::CloudAssistantResolveApprovalRequest,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend
+                .bot()
+                .resolve_cloud_assistant_approval(request)
+                .await
+        });
+        cx.spawn(async move |this, cx| {
+            let outcome = runner.await;
+            let _ = this.update(cx, |this, cx| {
+                match outcome {
+                    Ok(Ok(_)) => {
+                        this.refresh_cloud_assistant_catalog(cx);
+                        this.schedule_bot_event_refresh(true, cx);
+                    }
+                    Ok(Err(err)) => this.bot_shell.set_action_error(err.message),
+                    Err(_) => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn resolve_cloud_assistant_handoff_consent_from_nsh(
+        &mut self,
+        request: vibex_core::CloudAssistantResolveHandoffConsentRequest,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend
+                .bot()
+                .resolve_cloud_assistant_handoff_consent(request)
+                .await
+        });
+        cx.spawn(async move |this, cx| {
+            let outcome = runner.await;
+            let _ = this.update(cx, |this, cx| {
+                match outcome {
+                    Ok(Ok(_)) => {
+                        this.refresh_cloud_assistant_catalog(cx);
+                        this.schedule_bot_event_refresh(true, cx);
+                    }
+                    Ok(Err(err)) => this.bot_shell.set_action_error(err.message),
+                    Err(_) => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn cancel_cloud_assistant_handoff_from_nsh(
+        &mut self,
+        handoff_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend
+                .bot()
+                .cancel_cloud_assistant_handoff(handoff_id)
+                .await
+        });
+        cx.spawn(async move |this, cx| {
+            let outcome = runner.await;
+            let _ = this.update(cx, |this, cx| {
+                match outcome {
+                    Ok(Ok(_)) => {
+                        this.refresh_cloud_assistant_catalog(cx);
+                        this.schedule_bot_event_refresh(true, cx);
+                    }
+                    Ok(Err(err)) => this.bot_shell.set_action_error(err.message),
+                    Err(_) => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn update_cloud_assistant_handoff_grant_from_nsh(
+        &mut self,
+        request: vibex_core::CloudAssistantHandoffGrantRequest,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend
+                .bot()
+                .update_cloud_assistant_handoff_grant(request)
+                .await
+        });
+        cx.spawn(async move |this, cx| {
+            let outcome = runner.await;
+            let _ = this.update(cx, |this, cx| {
+                match outcome {
+                    Ok(Ok(_)) => {
+                        this.refresh_cloud_assistant_catalog(cx);
+                        this.schedule_bot_event_refresh(true, cx);
+                    }
+                    Ok(Err(err)) => this.bot_shell.set_action_error(err.message),
+                    Err(_) => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn disconnect_colleague_from_nsh(&mut self, instance_id: String, cx: &mut Context<Self>) {
@@ -8283,6 +8868,7 @@ fn build_bot_theme_palette<T>(
         t.border
     };
     let composer_focus_border = crate::motion::mix(composer_border, t.ring, 0.6);
+    let (inline_code_fg, inline_code_bg) = crate::markdown::inline_code_tint_colors(t);
     BotSpaceThemePalette {
         dark: is_dark,
         sidebar_bg,
@@ -8314,6 +8900,14 @@ fn build_bot_theme_palette<T>(
         warning: hsla_to_theme_rgba(t.warning),
         danger: hsla_to_theme_rgba(t.danger),
         danger_fg: hsla_to_theme_rgba(t.danger_foreground),
+        info: hsla_to_theme_rgba(t.info),
+        inline_code_fg: hsla_to_theme_rgba(inline_code_fg),
+        inline_code_bg: hsla_to_theme_rgba(inline_code_bg),
+        chart_1: hsla_to_theme_rgba(t.chart_1),
+        chart_2: hsla_to_theme_rgba(t.chart_2),
+        chart_3: hsla_to_theme_rgba(t.chart_3),
+        chart_4: hsla_to_theme_rgba(t.chart_4),
+        chart_5: hsla_to_theme_rgba(t.chart_5),
         bot_bubble_bg: hsla_to_theme_rgba(bot_bubble_bg),
         bot_bubble_border: hsla_to_theme_rgba(t.border.opacity(0.75)),
         user_bubble_bg: hsla_to_theme_rgba(user_bubble_bg),
@@ -8603,6 +9197,9 @@ impl VibexWorkbench {
         let Some(bot) = self.bot_shell.bots.iter().find(|b| b.id == bot_id).cloned() else {
             return;
         };
+        if bot.backing_kind == vibex_core::BotBackingKind::CloudAssistant {
+            return;
+        }
 
         // Already active on this Bot: reveal or reopen the floating Companion Pill.
         if let Some(active) = self.bot_shell.active_live_copilot.clone() {
@@ -9833,14 +10430,35 @@ mod tests {
             state.direct_scope_key_for_bot(&bot_id, Some(&topic_a))
         );
 
-        // Projected ordering: main first, then active sub-topics, then archived topics.
+        // Projected ordering: main first, then active sub-topics (newest created_at_ms
+        // first regardless of updated_at_ms bumps), then archived topics.
+        let topic_c = VibexSessionId::new();
+        state.home_sessions_by_bot.get_mut(&bot_id).unwrap().push(
+            vibex_core::BotHomeSessionSummary {
+                bot_id: bot_id.clone(),
+                session_id: topic_c.clone(),
+                is_home: false,
+                title: "Newer Topic C".to_string(),
+                message_count: 1,
+                preview: None,
+                created_at_ms: 220,
+                updated_at_ms: 220,
+                state: AgentSessionState::Idle,
+                unread_count: 0,
+                pending_attention_count: 0,
+                archived_at_ms: None,
+                pending_context_reset_at_ms: None,
+            },
+        );
         let projected = state.projected_home_sessions_for(&bot_id, Some(&main_sid));
         assert_eq!(projected[0].session_id, main_sid);
         assert!(projected[0].is_home);
-        assert_eq!(projected[1].session_id, topic_a);
-        assert!(projected[1].archived_at_ms.is_none());
-        assert_eq!(projected[2].session_id, topic_b);
-        assert!(projected[2].archived_at_ms.is_some());
+        // topic_c (created=220, updated=220) stays ahead of topic_a (created=200, updated=300).
+        assert_eq!(projected[1].session_id, topic_c);
+        assert_eq!(projected[2].session_id, topic_a);
+        assert!(projected[2].archived_at_ms.is_none());
+        assert_eq!(projected[3].session_id, topic_b);
+        assert!(projected[3].archived_at_ms.is_some());
 
         // Per-topic unread counts aggregate onto the Bot and clear individually.
         state.record_topic_unread(&bot_id, &main_sid);

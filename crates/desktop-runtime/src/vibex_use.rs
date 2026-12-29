@@ -114,8 +114,35 @@ pub trait PluginAgentToolRuntime: Send + Sync + 'static {
     ) -> VibexUseDynamicToolFuture<'a>;
 }
 
+#[cfg(unix)]
+type VibexUseDbFileIdentity = (u64, u64);
+
+#[cfg(not(unix))]
+type VibexUseDbFileIdentity = ();
+
+fn vibex_use_db_file_identity(path: &std::path::Path) -> Option<VibexUseDbFileIdentity> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let metadata = std::fs::metadata(path).ok()?;
+        Some((metadata.dev(), metadata.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Some(())
+    }
+}
+
+struct CachedVibexUseDbConnection {
+    conn: DbConnection,
+    file_identity: Option<VibexUseDbFileIdentity>,
+}
+
 pub struct VibexUseService {
     db_path: PathBuf,
+    read_connection: std::sync::Mutex<Option<CachedVibexUseDbConnection>>,
     home_dir: std::sync::OnceLock<PathBuf>,
     authority: String,
     manager: Arc<AgentManager>,
@@ -154,6 +181,7 @@ impl VibexUseService {
     ) -> Arc<Self> {
         Arc::new(Self {
             db_path: db_path.into(),
+            read_connection: std::sync::Mutex::new(None),
             home_dir: std::sync::OnceLock::new(),
             authority: authority.into(),
             progress: manager.execution_progress(),
@@ -430,6 +458,46 @@ impl VibexUseService {
             apply_migrations(&mut conn)?;
         }
         Ok(conn)
+    }
+
+    /// Runs a short read-only query against a reusable connection with a warm
+    /// SQLite schema and statement cache, avoiding repeated cold opens on
+    /// high-frequency sidebar tree refreshes. Reopens automatically if the
+    /// database file is replaced on disk (e.g. restore) or a query errors.
+    pub(super) fn with_read_connection<R>(
+        &self,
+        f: impl FnOnce(&DbConnection) -> VibexResult<R>,
+    ) -> VibexResult<R> {
+        let mut guard = self
+            .read_connection
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let current_identity = vibex_use_db_file_identity(&self.db_path);
+        if guard
+            .as_ref()
+            .is_some_and(|cached| cached.file_identity != current_identity)
+        {
+            *guard = None;
+        }
+        if guard.is_none() {
+            let conn = self.open()?;
+            conn.set_prepared_statement_cache_capacity(64);
+            let file_identity = vibex_use_db_file_identity(&self.db_path);
+            *guard = Some(CachedVibexUseDbConnection {
+                conn,
+                file_identity,
+            });
+        }
+        let cached = guard
+            .as_ref()
+            .expect("the VibexUseService read connection was opened just above");
+        match f(&cached.conn) {
+            Ok(value) => Ok(value),
+            Err(error) => {
+                *guard = None;
+                Err(error)
+            }
+        }
     }
 
     fn notify_progress(&self) {
@@ -6431,14 +6499,15 @@ impl VibexUseService {
         &self,
         parent_session_id: &VibexSessionId,
     ) -> VibexResult<Vec<SessionTreeNode>> {
-        let conn = self.open()?;
-        let mut nodes = Vec::new();
-        for child in SessionOwnershipRepository::child_ids(&conn, parent_session_id)? {
-            if let Some(node) = self.session_tree_node_on(&conn, &child)? {
-                nodes.push(node);
+        self.with_read_connection(|conn| {
+            let mut nodes = Vec::new();
+            for child in SessionOwnershipRepository::child_ids(conn, parent_session_id)? {
+                if let Some(node) = self.session_tree_node_on(conn, &child)? {
+                    nodes.push(node);
+                }
             }
-        }
-        Ok(nodes)
+            Ok(nodes)
+        })
     }
 
     /// Every delegated descendant of the given roots, in one read.
@@ -6447,30 +6516,31 @@ impl VibexUseService {
     /// register group members, and reading it once keeps that off the render
     /// path's per-parent query cost.
     pub fn delegation_forest(&self, roots: &[VibexSessionId]) -> VibexResult<Vec<SessionTreeNode>> {
-        let conn = self.open()?;
-        let mut nodes = Vec::new();
-        let mut frontier: Vec<VibexSessionId> = roots.to_vec();
-        let mut seen: std::collections::BTreeSet<String> =
-            roots.iter().map(|root| root.as_str().to_string()).collect();
-        for _ in 0..32 {
-            if frontier.is_empty() {
-                break;
-            }
-            let mut next = Vec::new();
-            for parent in frontier {
-                for child in SessionOwnershipRepository::child_ids(&conn, &parent)? {
-                    if !seen.insert(child.as_str().to_string()) {
-                        continue;
-                    }
-                    if let Some(node) = self.session_tree_node_on(&conn, &child)? {
-                        nodes.push(node);
-                    }
-                    next.push(child);
+        self.with_read_connection(|conn| {
+            let mut nodes = Vec::new();
+            let mut frontier: Vec<VibexSessionId> = roots.to_vec();
+            let mut seen: std::collections::BTreeSet<String> =
+                roots.iter().map(|root| root.as_str().to_string()).collect();
+            for _ in 0..32 {
+                if frontier.is_empty() {
+                    break;
                 }
+                let mut next = Vec::new();
+                for parent in frontier {
+                    for child in SessionOwnershipRepository::child_ids(conn, &parent)? {
+                        if !seen.insert(child.as_str().to_string()) {
+                            continue;
+                        }
+                        if let Some(node) = self.session_tree_node_on(conn, &child)? {
+                            nodes.push(node);
+                        }
+                        next.push(child);
+                    }
+                }
+                frontier = next;
             }
-            frontier = next;
-        }
-        Ok(nodes)
+            Ok(nodes)
+        })
     }
 
     /// The node for one session, regardless of who its parent is.
@@ -6478,8 +6548,7 @@ impl VibexUseService {
         &self,
         session_id: &VibexSessionId,
     ) -> VibexResult<Option<SessionTreeNode>> {
-        let conn = self.open()?;
-        self.session_tree_node_on(&conn, session_id)
+        self.with_read_connection(|conn| self.session_tree_node_on(conn, session_id))
     }
 
     fn session_tree_node_on(
@@ -6798,6 +6867,10 @@ impl VibexUseToolHost for VibexUseService {
                     Box::pin(self.bot_message_peer(&actor, &arguments)).await
                 }
                 VibexUseTool::BotPeerList => Box::pin(self.bot_peer_list(&actor, &arguments)).await,
+                VibexUseTool::BotCloudAssistantList => self.bot_cloud_assistant_list(&actor),
+                VibexUseTool::BotCloudAssistantHandoff => {
+                    Box::pin(self.bot_cloud_assistant_handoff(&actor, &arguments)).await
+                }
                 VibexUseTool::BotPeerEscalateOwner => {
                     self.bot_peer_escalate_owner(&actor, &arguments)
                 }
@@ -7900,6 +7973,71 @@ impl VibexUseService {
             "homeSessionId": created.home_session_id.map(|id| id.to_string()),
             "messaged": messaged,
         }))
+    }
+
+    fn bot_cloud_assistant_list(&self, actor: &VibexUseActor) -> VibexResult<serde_json::Value> {
+        let (bots, _caller_bot) = self.require_bot_context(actor)?;
+        let cloud = bots.cloud_assistants().ok_or_else(|| {
+            VibexError::capability(
+                "cloud_assistant_unavailable",
+                "Cloud Assistant runtime is not attached",
+            )
+        })?;
+        let assistants = cloud.list_cloud_assistants_for_tool()?;
+        Ok(serde_json::json!({ "cloudAssistants": assistants }))
+    }
+
+    async fn bot_cloud_assistant_handoff(
+        &self,
+        actor: &VibexUseActor,
+        arguments: &serde_json::Value,
+    ) -> VibexResult<serde_json::Value> {
+        let (bots, caller_bot) = self.require_bot_context(actor)?;
+        let cloud = bots.cloud_assistants().ok_or_else(|| {
+            VibexError::capability(
+                "cloud_assistant_unavailable",
+                "Cloud Assistant runtime is not attached",
+            )
+        })?;
+        let target_bot = required_string(arguments, "targetBot", 256)?;
+        let title = required_string(arguments, "title", 200)?;
+        let prompt = required_string(arguments, "prompt", 16384)?;
+        let context_summary =
+            optional_string(arguments, "contextSummary", 8192).unwrap_or_default();
+        let conversation_mode = match optional_string(arguments, "conversationMode", 32).as_deref()
+        {
+            Some("new_if_supported") => {
+                vibex_core::CloudAssistantHandoffConversationMode::NewIfSupported
+            }
+            _ => vibex_core::CloudAssistantHandoffConversationMode::Primary,
+        };
+        let idempotency_key = optional_string(arguments, "idempotencyKey", 128);
+        let (authority, _source_kind) = self.resolve_bot_turn_authority(bots, &actor.session_id);
+        let origin = match authority {
+            vibex_core::BotInputAuthority::OwnerRoutine => {
+                vibex_core::CloudAssistantHandoffOrigin::RoutineRun
+            }
+            _ => vibex_core::CloudAssistantHandoffOrigin::BotAutonomous,
+        };
+        let handoff = cloud
+            .initiate_handoff(
+                Some(caller_bot.id),
+                actor.session_id.clone(),
+                origin,
+                &target_bot,
+                title,
+                prompt,
+                context_summary,
+                conversation_mode,
+                idempotency_key,
+            )
+            .await?;
+        serde_json::to_value(handoff).map_err(|err| {
+            VibexError::storage(
+                "cloud_assistant_handoff_encode_failed",
+                format!("failed to encode handoff result: {err}"),
+            )
+        })
     }
 
     async fn bot_peer_list(

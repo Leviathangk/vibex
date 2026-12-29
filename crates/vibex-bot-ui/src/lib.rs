@@ -7,6 +7,7 @@ pub mod avatar;
 pub mod bridge;
 pub mod carousel;
 pub mod chat;
+pub mod cloud_assistant;
 pub mod colleague_link;
 pub mod color_picker;
 pub mod composer_extras;
@@ -17,6 +18,7 @@ pub mod icons;
 pub mod inline_token;
 pub mod inspector;
 pub mod live_pill;
+pub mod reply_cards;
 pub mod runtime_picker;
 pub mod sidebar;
 pub mod studio;
@@ -35,13 +37,14 @@ pub use crate::bridge::{
     BotDocTarget, BotFavoriteRuntimeModel, BotFilePreviewSnapshot, BotIdleCandidate,
     BotLiveDeviceControl, BotMentionSessionChoice, BotPredictedInput, BotProjectChoice,
     BotRoomStreamingReply, BotRoutinePreset, BotRuntimeHealthTone, BotRuntimeSectionSnapshot,
-    BotSidebarGroup, BotSidebarMultiInstanceMode, BotSpaceAppearance, BotSpaceBridge,
-    BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot, BotSpaceThemePalette, BotSpaceViewTarget,
-    BotStageModality, BotUiSurfaceInlineState, BotUiSurfaceSnapshotState, BotWorkspaceChoice,
-    BotWorkspaceFileItem, DEFAULT_BOT_INSPECTOR_WIDTH, MAX_BOT_INSPECTOR_WIDTH,
-    MIN_BOT_CHAT_PANE_WIDTH, MIN_BOT_INSPECTOR_WIDTH, OverlayDismissScope, PrefillComposerRequest,
-    RevealInspectorRequest, RevealInspectorTarget, SidebarHoverPreview, SidebarHoverTarget,
-    ThemeRgba, clamp_bot_inspector_width,
+    BotSidebarGroup, BotSidebarMultiInstanceMode, BotSidebarSort, BotSpaceAppearance,
+    BotSpaceBridge, BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot, BotSpaceThemePalette,
+    BotSpaceViewTarget, BotStageModality, BotTopicSort, BotUiSurfaceInlineState,
+    BotUiSurfaceSnapshotState, BotWorkspaceChoice, BotWorkspaceFileItem,
+    DEFAULT_BOT_INSPECTOR_WIDTH, MAX_BOT_INSPECTOR_WIDTH, MIN_BOT_CHAT_PANE_WIDTH,
+    MIN_BOT_INSPECTOR_WIDTH, OverlayDismissScope, PrefillComposerRequest, RevealInspectorRequest,
+    RevealInspectorTarget, SidebarHoverPreview, SidebarHoverTarget, ThemeRgba,
+    clamp_bot_inspector_width,
 };
 pub use crate::live_pill::{
     BotLiveDockEdge, BotLivePillBridge, BotLivePillCommand, BotLivePillRoot, BotLivePillSnapshot,
@@ -299,11 +302,15 @@ pub fn BotMainRoot() -> impl IntoElement {
         code_block_px: f32,
         code_font_weight: u16,
         code_font_family: Option<SharedString>,
+        inline_code_highlight_enabled: bool,
+        inline_code_fg: Hsla,
+        inline_code_bg: Hsla,
     }
 
     let code_typography_memo = computed(move || {
         snapshot.with(|snap| {
             let app = &snap.appearance;
+            let theme = SpaceTheme::from_snapshot(snap);
             CodeTypographyMemo {
                 inline_code_px: app.markdown_inline_code_px(),
                 code_block_px: app.code_font_base_px(),
@@ -314,9 +321,14 @@ pub fn BotMainRoot() -> impl IntoElement {
                     .map(str::trim)
                     .filter(|f| !f.is_empty())
                     .map(|f| SharedString::from(f.to_string())),
+                inline_code_highlight_enabled: app.inline_code_highlight_enabled,
+                inline_code_fg: theme.inline_code_fg,
+                inline_code_bg: theme.inline_code_bg,
             }
         })
     });
+
+    provide_context(reply_cards::BotReplyCardStore::new());
 
     // Tune Markdown bubble rhythm (matching user-bubble 20.5px line height and
     // comfortable paragraph/list spacing) and propagate user code typography
@@ -344,6 +356,14 @@ pub fn BotMainRoot() -> impl IntoElement {
                     .font_weight(FontWeight(typo.code_font_weight));
                 if let Some(family) = typo.code_font_family {
                     s = s.font_family(family);
+                }
+                if typo.inline_code_highlight_enabled {
+                    s = s
+                        .text_color(typo.inline_code_fg)
+                        .bg(typo.inline_code_bg)
+                        .rounded(px(4.0))
+                        .px(px(4.0))
+                        .py(px(0.5));
                 }
                 s
             })
@@ -400,6 +420,7 @@ pub fn BotMainRoot() -> impl IntoElement {
     let new_group_linked_expanded = signal(false);
     let selected_idle_bots = signal(Vec::<BotId>::new());
     let colleague_dialog_signals = colleague_link::ColleagueLinkDialogSignals::new();
+    let cloud_dialog_signals = cloud_assistant::CloudAssistantDialogSignals::new();
     let peer_direct_draft = signal(String::new());
     let avatar_clock = avatar::use_avatar_clock();
 
@@ -707,6 +728,8 @@ pub fn BotMainRoot() -> impl IntoElement {
         computed(move || snapshot.with(|snap| snap.idle_review_open && !snap.idle_bots.is_empty()));
     let has_colleague_link_dialog =
         computed(move || snapshot.with(|snap| snap.colleague_link_dialog.open));
+    let has_cloud_assistant_dialog =
+        computed(move || snapshot.with(|snap| snap.cloud_assistant_dialog.open));
 
     let bridge_stage = bridge.clone();
     let bridge_inspector_rt = bridge.clone();
@@ -715,6 +738,7 @@ pub fn BotMainRoot() -> impl IntoElement {
     let bridge_toast = bridge.clone();
     let bridge_idle = bridge.clone();
     let bridge_colleague_dlg = bridge.clone();
+    let bridge_cloud_dlg = bridge.clone();
     let bridge_bubble_menu = bridge.clone();
     let bridge_dismiss_press = bridge.clone();
     let bridge_dismiss_ctx = bridge;
@@ -1003,6 +1027,7 @@ pub fn BotMainRoot() -> impl IntoElement {
         let (has_doc_editor, has_file_preview) =
             snapshot.with(|snap| (snap.doc_editor.is_some(), snap.file_preview.is_some()));
         let has_floating_overlay = has_colleague_link_dialog.get()
+            || has_cloud_assistant_dialog.get()
             || bubble_context_menu.with(|m| m.is_some())
             || history_menu_open.get()
             || renaming_topic.get()
@@ -1046,6 +1071,11 @@ pub fn BotMainRoot() -> impl IntoElement {
                     };
                     match action {
                         BotSpaceEscapeAction::CloseFloatingOverlay => {
+                            if has_cloud_assistant_dialog.get_untracked() {
+                                cloud_dialog_signals.reset();
+                                b_esc.send(BotSpaceCommand::CloseCloudAssistantDialog);
+                                return;
+                            }
                             if has_colleague_link_dialog.get_untracked() {
                                 b_esc.send(BotSpaceCommand::CloseColleagueLinkDialog);
                                 return;
@@ -1305,6 +1335,28 @@ pub fn BotMainRoot() -> impl IntoElement {
                             theme,
                             b_dlg.clone(),
                             colleague_dialog_signals,
+                        )
+                        .into_element()
+                    } else {
+                        view().into_element()
+                    }
+                })
+            },
+        ))
+        // 1-step Connect / Reconnect Cloud Assistant dialog
+        .child(when(
+            move || has_cloud_assistant_dialog.get(),
+            move || {
+                let b_dlg = bridge_cloud_dlg.clone();
+                dynamic(move || {
+                    let snap = snapshot.get();
+                    if snap.cloud_assistant_dialog.open {
+                        let theme = SpaceTheme::from_snapshot(&snap);
+                        cloud_assistant::render_cloud_assistant_connect_dialog(
+                            &snap,
+                            theme,
+                            b_dlg.clone(),
+                            cloud_dialog_signals,
                         )
                         .into_element()
                     } else {
@@ -1824,6 +1876,8 @@ mod tests {
                 slug: name.to_ascii_lowercase(),
                 name: name.to_string(),
                 description: String::new(),
+                backing_kind: Default::default(),
+                cloud_assistant_account_id: None,
                 template_id: None,
                 avatar: BotAvatar::default(),
                 reply_style: BotReplyStyle::default(),

@@ -8,18 +8,20 @@
 //! - AI / Bot Markdown replies.
 
 use std::{
+    cell::Cell,
     collections::{BTreeMap, HashMap},
     future::Future,
     hash::{Hash, Hasher},
     path::{Path, PathBuf},
+    rc::Rc,
     sync::{Arc, Mutex, OnceLock},
 };
 
 use gpui::{
-    AnyElement, App, Asset, ClipboardItem, ElementId, FontWeight, Hsla, ImageCacheError,
+    AnyElement, App, Asset, Bounds, ClipboardItem, ElementId, FontWeight, Hsla, ImageCacheError,
     InteractiveElement as _, IntoElement as _, MouseButton, ObjectFit, ParentElement as _, Pixels,
     RenderImage, Rgba, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
-    StyledImage as _, Window, div, img, prelude::FluentBuilder as _, px,
+    StyledImage as _, Window, canvas, div, img, prelude::FluentBuilder as _, px,
 };
 use gpui_base::text::{
     InlineElement, InlineRenderContext, MarkdownNode, MarkdownParseContext, MarkdownPlugin,
@@ -27,6 +29,7 @@ use gpui_base::text::{
 };
 use gpui_component::{
     ActiveTheme as _, Icon, IconName, h_flex,
+    hover_card::{HoverCard, HoverCardState},
     input::InlineTokenContext,
     menu::{ContextMenuExt as _, PopupMenuItem},
     tooltip::Tooltip,
@@ -35,6 +38,10 @@ use vibex_core::{BotAvatar, BotAvatarKind, BotExpressionState, FileEntryKind};
 use vibex_desktop_model::{FileIconKind, file_icon_descriptor};
 use vibex_ui::{
     bot_avatar::{AvatarRenderPalette, AvatarRgba, render_bot_avatar_svg},
+    file_preview::{
+        WorkspaceFileIndex, normalize_relative_slash_path, parse_file_target_with_range,
+        resolve_inline_code_file_ref, strip_workspace_root,
+    },
     inline_token::{
         InlineToken, InlineTokenKind, KnownInlineEntity, SIDE_CHAT_PARENT_TITLE_MAX_COLS,
         classify_composer_token, classify_markdown_link, decode_inline_token_url,
@@ -43,6 +50,9 @@ use vibex_ui::{
 };
 
 use crate::assets::{agent_brand_icon, file_icon};
+use crate::file_hover_preview::{
+    FILE_HOVER_CLOSE_DELAY, FILE_HOVER_OPEN_DELAY, FileHoverTarget, resolve_file_hover_anchor,
+};
 use crate::locale::{ResolvedLocale, text_for};
 
 const PLUGIN_NAME: &str = "vibex-inline-token";
@@ -55,6 +65,34 @@ pub(super) type InlineTokenActivate = Arc<dyn Fn(InlineToken, &mut Window, &mut 
 /// Invoked when the user clicks an inline attachment link (`vibex-attachment:N`).
 pub(super) type InlineAttachmentActivate = Arc<dyn Fn(String, &mut Window, &mut App) + Send + Sync>;
 
+/// Builds an interactive hover preview card for an inline attachment chip
+/// (such as a collapsed pasted-text block).
+pub(super) type InlineAttachmentHoverRender = Arc<
+    dyn Fn(String, gpui::WeakEntity<HoverCardState>, &mut Window, &mut App) -> Option<AnyElement>
+        + Send
+        + Sync,
+>;
+
+/// Invoked when a file chip hover card opens so the workbench can ensure the
+/// file/folder preview payload is loaded into the shared cache.
+pub(super) type FileHoverOpenCallback = Arc<dyn Fn(FileHoverTarget, &mut App) + Send + Sync>;
+
+/// Builds the live file/folder hover preview card inside an open `HoverCard`.
+pub(super) type FileHoverRenderCallback = Arc<
+    dyn Fn(FileHoverTarget, gpui::WeakEntity<HoverCardState>, &mut Window, &mut App) -> AnyElement
+        + Send
+        + Sync,
+>;
+
+/// Optional interactive hover preview wiring for inline file reference chips.
+#[derive(Clone)]
+pub(super) struct FileHoverProvider {
+    pub enabled: bool,
+    pub workspace_index: Arc<WorkspaceFileIndex>,
+    pub on_hover_open: FileHoverOpenCallback,
+    pub render_preview: FileHoverRenderCallback,
+}
+
 fn syntax_color(style: Option<gpui_component::highlighter::ThemeStyle>) -> Option<Hsla> {
     style.and_then(|entry| gpui::HighlightStyle::from(entry).color)
 }
@@ -66,7 +104,7 @@ fn is_chromatic(color: Hsla) -> bool {
 /// Distinct semantic foreground color for each inline token category, derived
 /// from the user's active theme palette so icons and labels change harmoniously
 /// whenever the theme switches (built-in or custom).
-pub(super) fn inline_token_color(kind: InlineTokenKind, cx: &App) -> Hsla {
+pub(crate) fn inline_token_color(kind: InlineTokenKind, cx: &App) -> Hsla {
     let theme = cx.theme();
     let syntax = &theme.highlight_theme.style.syntax;
     match kind {
@@ -726,13 +764,16 @@ enum ParsedInlineToken {
 }
 
 /// Markdown plugin that renders `vibex-token://`, `vibex-attachment:`,
-/// `vibex://`, and local file/image links as interactive colored icon + text
-/// inline elements.
+/// `vibex://`, local file/image links, and workspace file inline-code mentions
+/// as interactive colored icon + text inline elements with optional hover
+/// previews.
 pub(super) struct InlineTokenMarkdownPlugin {
     attachment_kinds: Arc<BTreeMap<String, InlineTokenKind>>,
     bot_avatars: Arc<BTreeMap<String, BotAvatar>>,
     side_chat_parent_titles: Arc<BTreeMap<String, Option<String>>>,
     known: Arc<Vec<KnownInlineEntity>>,
+    file_hover: Option<FileHoverProvider>,
+    attachment_hover: Option<InlineAttachmentHoverRender>,
     locale: ResolvedLocale,
     on_activate: InlineTokenActivate,
     on_attachment_activate: Option<InlineAttachmentActivate>,
@@ -740,11 +781,13 @@ pub(super) struct InlineTokenMarkdownPlugin {
 }
 
 impl InlineTokenMarkdownPlugin {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         known: Arc<Vec<KnownInlineEntity>>,
         bot_avatars: Arc<BTreeMap<String, BotAvatar>>,
         side_chat_parent_titles: Arc<BTreeMap<String, Option<String>>>,
         attachment_kinds: Arc<BTreeMap<String, InlineTokenKind>>,
+        file_hover: Option<FileHoverProvider>,
         locale: ResolvedLocale,
         on_activate: InlineTokenActivate,
         on_attachment_activate: Option<InlineAttachmentActivate>,
@@ -771,16 +814,27 @@ impl InlineTokenMarkdownPlugin {
             side_id.hash(&mut hasher);
             parent_title.hash(&mut hasher);
         }
+        if let Some(hover) = file_hover.as_ref() {
+            hover.enabled.hash(&mut hasher);
+            hover.workspace_index.fingerprint().hash(&mut hasher);
+        }
         Self {
             attachment_kinds,
             bot_avatars,
             side_chat_parent_titles,
             known,
+            file_hover,
+            attachment_hover: None,
             locale,
             on_activate,
             on_attachment_activate,
             parser_revision: hasher.finish(),
         }
+    }
+
+    pub(super) fn with_attachment_hover(mut self, hover: InlineAttachmentHoverRender) -> Self {
+        self.attachment_hover = Some(hover);
+        self
     }
 
     pub(super) fn parser_revision(&self) -> u64 {
@@ -814,6 +868,37 @@ impl MarkdownPlugin for InlineTokenMarkdownPlugin {
     }
 
     fn parse(&self, node: &MarkdownAst, cx: &MarkdownParseContext<'_>) -> Option<MarkdownNode> {
+        if let MarkdownAst::InlineCode(code) = node {
+            let hover = self.file_hover.as_ref()?;
+            if hover.workspace_index.is_empty() {
+                return None;
+            }
+            let resolved = resolve_inline_code_file_ref(&code.value, &hover.workspace_index)?;
+            let label = resolved.chip_label();
+            let target = if resolved.is_directory {
+                format!("{}/", resolved.path.trim_end_matches('/'))
+            } else {
+                resolved.target_with_range()
+            };
+            let markdown = cx
+                .node_source(node)
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("`{}`", code.value));
+            let token = InlineToken {
+                kind: InlineTokenKind::File,
+                label: label.clone(),
+                raw: code.value.clone(),
+                target,
+                agent_identity: None,
+            };
+            return Some(
+                MarkdownNode::new(PLUGIN_NAME, ParsedInlineToken::Token(token))
+                    .text(label.clone())
+                    .markdown(markdown)
+                    .accessibility_label(label),
+            );
+        }
+
         let MarkdownAst::Link(link) = node else {
             return None;
         };
@@ -867,7 +952,7 @@ impl MarkdownPlugin for InlineTokenMarkdownPlugin {
         &self,
         node: &MarkdownNode,
         context: &InlineRenderContext,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut App,
     ) -> Option<InlineElement> {
         let parsed = node.data::<ParsedInlineToken>()?;
@@ -977,8 +1062,22 @@ impl MarkdownPlugin for InlineTokenMarkdownPlugin {
         let menu_token = click_token.clone();
         let menu_attachment_key = click_attachment_key.clone();
 
+        let file_hover_target = matches!(kind, InlineTokenKind::File | InlineTokenKind::Image)
+            .then(|| {
+                let provider = self.file_hover.as_ref()?;
+                if !provider.enabled {
+                    return None;
+                }
+                let raw_target = target?;
+                resolve_file_hover_target(raw_target, &provider.workspace_index)
+            })
+            .flatten();
+        let paste_hover_key = (kind == InlineTokenKind::Paste && self.attachment_hover.is_some())
+            .then(|| click_attachment_key.clone())
+            .flatten();
+
         let element = h_flex()
-            .id(ElementId::Name(id))
+            .id(ElementId::Name(id.clone()))
             .debug_selector(move || format!("vibex-inline-token-{}", kind.as_str()))
             .flex_none()
             .items_center()
@@ -1000,7 +1099,15 @@ impl MarkdownPlugin for InlineTokenMarkdownPlugin {
             .tab_stop(true)
             .role(Role::Button)
             .aria_label(aria_label)
-            .tooltip(move |window, cx| Tooltip::new(tooltip_label.clone()).build(window, cx))
+            .when(
+                file_hover_target.is_none() && paste_hover_key.is_none(),
+                |this| {
+                    let tooltip_label = tooltip_label.clone();
+                    this.tooltip(move |window, cx| {
+                        Tooltip::new(tooltip_label.clone()).build(window, cx)
+                    })
+                },
+            )
             .hover(move |style| style.bg(hover_bg))
             .active(move |style| style.bg(active_bg))
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
@@ -1049,6 +1156,21 @@ impl MarkdownPlugin for InlineTokenMarkdownPlugin {
                                     .child(format!("· {parent}")),
                             )
                         })
+                        .into_any_element()
+                } else if kind == InlineTokenKind::File
+                    && let Some((name_part, line_suffix)) = split_file_chip_line_suffix(&label)
+                {
+                    h_flex()
+                        .flex_none()
+                        .items_center()
+                        .child(div().flex_none().child(name_part.to_string()))
+                        .child(
+                            div()
+                                .flex_none()
+                                .font_weight(FontWeight(400.0))
+                                .text_color(cx.theme().muted_foreground)
+                                .child(format!(":{line_suffix}")),
+                        )
                         .into_any_element()
                 } else {
                     div().flex_none().child(label).into_any_element()
@@ -1103,8 +1225,173 @@ impl MarkdownPlugin for InlineTokenMarkdownPlugin {
             element.into_any_element()
         };
 
-        Some(InlineElement::new(element).with_baseline(px(baseline)))
+        let final_element = if let (Some(hover_key), Some(render_hover)) =
+            (paste_hover_key, self.attachment_hover.as_ref())
+        {
+            let render_hover = render_hover.clone();
+            let bounds_state = window.use_keyed_state(
+                SharedString::from(format!("paste-hover-bounds:{id}")),
+                cx,
+                |_, _| Rc::new(Cell::new(None::<Bounds<Pixels>>)),
+            );
+            let bounds_cell = bounds_state.read(cx).clone();
+            let anchor = crate::pasted_text_preview::resolve_pasted_text_hover_anchor(
+                bounds_cell.get(),
+                window.viewport_size(),
+                true,
+            );
+            let tracked_trigger = div().relative().child(element).child(
+                canvas(
+                    move |bounds, _, _| {
+                        bounds_cell.set(Some(bounds));
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full()
+                .top_0()
+                .left_0(),
+            );
+            HoverCard::new(SharedString::from(format!("paste-hover-card:{id}")))
+                .anchor(anchor)
+                .open_delay(crate::pasted_text_preview::PASTE_HOVER_OPEN_DELAY)
+                .close_delay(crate::pasted_text_preview::PASTE_HOVER_CLOSE_DELAY)
+                .p_0()
+                .trigger(tracked_trigger)
+                .content(move |_, window, cx| {
+                    let hover_entity = cx.entity().downgrade();
+                    render_hover(hover_key.clone(), hover_entity, window, cx)
+                        .unwrap_or_else(|| div().into_any_element())
+                })
+                .into_any_element()
+        } else if let (Some(hover_target), Some(provider)) =
+            (file_hover_target, self.file_hover.as_ref())
+        {
+            let on_hover_open = provider.on_hover_open.clone();
+            let render_preview = provider.render_preview.clone();
+            let open_target = hover_target.clone();
+            let render_target = hover_target;
+            let bounds_state = window.use_keyed_state(
+                SharedString::from(format!("file-hover-bounds:{id}")),
+                cx,
+                |_, _| Rc::new(Cell::new(None::<Bounds<Pixels>>)),
+            );
+            let bounds_cell = bounds_state.read(cx).clone();
+            let anchor =
+                resolve_file_hover_anchor(bounds_cell.get(), window.viewport_size().height);
+            let tracked_trigger = div().relative().child(element).child(
+                canvas(
+                    move |bounds, _, _| {
+                        bounds_cell.set(Some(bounds));
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full()
+                .top_0()
+                .left_0(),
+            );
+            HoverCard::new(SharedString::from(format!("file-hover-card:{id}")))
+                .anchor(anchor)
+                .open_delay(FILE_HOVER_OPEN_DELAY)
+                .close_delay(FILE_HOVER_CLOSE_DELAY)
+                .p_0()
+                .on_open_change(move |open, _, cx| {
+                    if *open {
+                        on_hover_open(open_target.clone(), cx);
+                    }
+                })
+                .trigger(tracked_trigger)
+                .content(move |_, window, cx| {
+                    let hover_entity = cx.entity().downgrade();
+                    render_preview(render_target.clone(), hover_entity, window, cx)
+                })
+                .into_any_element()
+        } else {
+            element
+        };
+
+        Some(InlineElement::new(final_element).with_baseline(px(baseline)))
     }
+}
+
+fn resolve_file_hover_target(
+    raw_target: &str,
+    workspace_index: &WorkspaceFileIndex,
+) -> Option<FileHoverTarget> {
+    let trimmed = raw_target.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with("vibex://")
+        || trimmed.starts_with("vibex-attachment:")
+    {
+        return None;
+    }
+    let stripped = trimmed
+        .strip_prefix("reference:file:")
+        .unwrap_or(trimmed)
+        .trim_start_matches('@')
+        .trim();
+    if stripped.is_empty()
+        || stripped.starts_with("vibex://")
+        || stripped.starts_with("vibex-attachment:")
+        || matches!(
+            vibex_ui::markdown::markdown_link_kind(stripped),
+            vibex_ui::markdown::MarkdownLinkKind::Web
+                | vibex_ui::markdown::MarkdownLinkKind::Unsupported
+        )
+    {
+        return None;
+    }
+    let (without_range, range) = parse_file_target_with_range(stripped);
+    let decoded = vibex_ui::markdown::normalize_local_file_path(&without_range);
+    let clean = decoded.trim();
+    if clean.is_empty() {
+        return None;
+    }
+    let trailing_slash = clean.ends_with('/') || clean.ends_with('\\');
+    let is_abs_local = Path::new(clean).is_absolute()
+        || clean.starts_with('/')
+        || vibex_ui::markdown::is_windows_drive_path(clean);
+
+    let (path, is_directory) =
+        if let Some(rel) = strip_workspace_root(clean, workspace_index.workspace_root.as_deref()) {
+            let is_dir = trailing_slash || workspace_index.contains_directory(&rel);
+            (rel, is_dir)
+        } else if is_abs_local {
+            let trimmed_abs = clean.trim_end_matches(['/', '\\']).to_string();
+            if trimmed_abs.is_empty() {
+                return None;
+            }
+            (trimmed_abs, trailing_slash)
+        } else {
+            let rel = normalize_relative_slash_path(clean);
+            if rel.is_empty() {
+                return None;
+            }
+            if let Some((resolved, is_dir)) = workspace_index.resolve_relative_entry(&rel) {
+                (resolved, trailing_slash || is_dir)
+            } else {
+                (rel, trailing_slash)
+            }
+        };
+
+    Some(FileHoverTarget {
+        path,
+        range: if is_directory { None } else { range },
+        is_directory,
+    })
+}
+
+fn split_file_chip_line_suffix(label: &str) -> Option<(&str, &str)> {
+    let (name, suffix) = label.rsplit_once(':')?;
+    if name.is_empty() || suffix.is_empty() {
+        return None;
+    }
+    let valid_suffix = suffix
+        .chars()
+        .all(|ch| ch.is_ascii_digit() || ch == '-' || ch == '\u{2013}')
+        && suffix.chars().any(|ch| ch.is_ascii_digit());
+    valid_suffix.then_some((name, suffix))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1421,5 +1708,139 @@ mod tests {
         assert_eq!(fp1, fp2);
         assert!(std::str::from_utf8(&first).unwrap().contains("<svg"));
         assert!(Arc::ptr_eq(&first, &second));
+    }
+
+    #[test]
+    fn resolve_file_hover_target_decodes_file_uris_ranges_and_boundaries() {
+        let index = WorkspaceFileIndex::new(
+            Some("/home/peatboy/code/peatboy/vibex-dev/vibex".to_string()),
+            [
+                ("apps/server/Cargo.toml".to_string(), false),
+                ("crates/db/src/cancellation.rs".to_string(), false),
+                ("apps/desktop".to_string(), true),
+            ],
+        );
+
+        let cargo = resolve_file_hover_target(
+            "file:///home/peatboy/code/peatboy/vibex-dev/vibex/apps/server/Cargo.toml",
+            &index,
+        )
+        .expect("file:// URI inside workspace should resolve to relative path");
+        assert_eq!(cargo.path, "apps/server/Cargo.toml");
+        assert_eq!(cargo.range, None);
+        assert!(!cargo.is_directory);
+
+        let ranged = resolve_file_hover_target(
+            "file:///home/peatboy/code/peatboy/vibex-dev/vibex/apps/server/Cargo.toml#L10-L24",
+            &index,
+        )
+        .expect("file:// URI with hash line range should resolve");
+        assert_eq!(ranged.path, "apps/server/Cargo.toml");
+        assert_eq!(
+            ranged.range,
+            Some(vibex_ui::file_preview::FileLineRange { start: 10, end: 24 })
+        );
+
+        let encoded = resolve_file_hover_target(
+            "file:///home/peatboy/code/peatboy/vibex-dev/vibex/docs/%E8%AE%BE%E8%AE%A1%20spec.md#L5",
+            &index,
+        )
+        .expect("percent-encoded UTF-8 file:// URI should decode");
+        assert_eq!(encoded.path, "docs/设计 spec.md");
+        assert_eq!(
+            encoded.range,
+            Some(vibex_ui::file_preview::FileLineRange { start: 5, end: 5 })
+        );
+
+        let external_sibling = resolve_file_hover_target(
+            "file:///home/peatboy/code/peatboy/vibex-dev/vibex-other/Cargo.toml",
+            &index,
+        )
+        .expect("sibling path outside workspace must remain absolute");
+        assert_eq!(
+            external_sibling.path,
+            "/home/peatboy/code/peatboy/vibex-dev/vibex-other/Cargo.toml"
+        );
+        assert!(!external_sibling.is_directory);
+
+        let dir_without_slash = resolve_file_hover_target(
+            "file:///home/peatboy/code/peatboy/vibex-dev/vibex/apps/desktop",
+            &index,
+        )
+        .expect("known directory without trailing slash should mark is_directory");
+        assert_eq!(dir_without_slash.path, "apps/desktop");
+        assert!(dir_without_slash.is_directory);
+        assert_eq!(dir_without_slash.range, None);
+
+        let bare_link = resolve_file_hover_target("cancellation.rs:42", &index)
+            .expect("unique basename link should resolve via workspace index");
+        assert_eq!(bare_link.path, "crates/db/src/cancellation.rs");
+        assert_eq!(
+            bare_link.range,
+            Some(vibex_ui::file_preview::FileLineRange { start: 42, end: 42 })
+        );
+
+        let win_index = WorkspaceFileIndex::new(Some(r"C:\Users\Alice\repo".to_string()), []);
+        let win_file =
+            resolve_file_hover_target("file:///C:/Users/Alice/repo/src/lib.rs#L12-L18", &win_index)
+                .expect("Windows file:// URI inside workspace should resolve");
+        assert_eq!(win_file.path, "src/lib.rs");
+        assert_eq!(
+            win_file.range,
+            Some(vibex_ui::file_preview::FileLineRange { start: 12, end: 18 })
+        );
+
+        assert!(resolve_file_hover_target("https://example.com/foo.rs", &index).is_none());
+        assert!(resolve_file_hover_target("file://", &index).is_none());
+
+        let bare_range = resolve_file_hover_target("cancellation.rs:42-50", &index)
+            .expect("unique basename link with line range should resolve");
+        assert_eq!(bare_range.path, "crates/db/src/cancellation.rs");
+        assert_eq!(
+            bare_range.range,
+            Some(vibex_ui::file_preview::FileLineRange { start: 42, end: 50 })
+        );
+
+        let bare_col = resolve_file_hover_target("cancellation.rs:42:8", &index)
+            .expect("unique basename link with line:col should resolve");
+        assert_eq!(bare_col.path, "crates/db/src/cancellation.rs");
+        assert_eq!(
+            bare_col.range,
+            Some(vibex_ui::file_preview::FileLineRange { start: 42, end: 42 })
+        );
+
+        let ref_prefixed = resolve_file_hover_target("reference:file:cancellation.rs:42", &index)
+            .expect("reference:file: target should strip prefix before link classification");
+        assert_eq!(ref_prefixed.path, "crates/db/src/cancellation.rs");
+        assert_eq!(
+            ref_prefixed.range,
+            Some(vibex_ui::file_preview::FileLineRange { start: 42, end: 42 })
+        );
+
+        let win_colon_range =
+            resolve_file_hover_target(r"C:\Users\Alice\repo\src\lib.rs:12:4", &win_index)
+                .expect("Windows path with :line:col should resolve");
+        assert_eq!(win_colon_range.path, "src/lib.rs");
+        assert_eq!(
+            win_colon_range.range,
+            Some(vibex_ui::file_preview::FileLineRange { start: 12, end: 12 })
+        );
+
+        for rejected in [
+            "mailto:someone@example.com",
+            "javascript:alert(1)",
+            "javascript:1",
+            "data:text/plain,hello",
+            "ftp://example.com/cancellation.rs",
+            "tel:555-1234",
+            "vibex://session/sess-1",
+            "vibex-attachment:0",
+            "reference:file:mailto:someone@example.com",
+        ] {
+            assert!(
+                resolve_file_hover_target(rejected, &index).is_none(),
+                "unsupported scheme or non-file URI must be rejected: {rejected}"
+            );
+        }
     }
 }

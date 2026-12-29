@@ -204,6 +204,52 @@ const ROW_MIN: f32 = 60.0;
 const TILE: f32 = 30.0;
 const TILE_ICON: f32 = 20.0;
 
+/// System capability and permission snapshot for Android Live Updates.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveUpdatesSystemStatus {
+    /// Android API level (`0` on platforms without Android Live Updates).
+    pub sdk_int: u32,
+    /// True on Android 16+ (API 36+) where Promoted Ongoing Live Updates are supported.
+    pub supports_promoted: bool,
+    /// True when standard notifications are permitted.
+    pub notifications_granted: bool,
+    /// True when `NotificationManager.canPostPromotedNotifications()` returns true.
+    pub promoted_granted: bool,
+    /// True when Android battery optimization is unrestricted for Vibex so OEM
+    /// tombstoning (e.g. ColorOS Hans) does not freeze background Live Updates sync.
+    pub battery_unrestricted: bool,
+    /// OEM family tag (`"color_os"`, `"oxygen_os"`, `"realme_ui"`, or `"standard"`).
+    pub oem_brand: String,
+    /// Human-readable ROM badge when detected (e.g. `"ColorOS 16"`), empty otherwise.
+    pub rom_badge: String,
+}
+
+impl Default for LiveUpdatesSystemStatus {
+    fn default() -> Self {
+        Self {
+            sdk_int: 0,
+            supports_promoted: false,
+            notifications_granted: false,
+            promoted_granted: false,
+            battery_unrestricted: true,
+            oem_brand: String::new(),
+            rom_badge: String::new(),
+        }
+    }
+}
+
+/// Callbacks and reactive state for the Live Updates / Fluid Cloud settings section.
+#[derive(Clone)]
+pub struct LiveUpdatesSettingsHost {
+    pub enabled: Signal<bool>,
+    pub lock_screen_details: Signal<bool>,
+    pub system_status: Signal<LiveUpdatesSystemStatus>,
+    pub on_set_enabled: Rc<dyn Fn(bool)>,
+    pub on_set_lock_screen_details: Rc<dyn Fn(bool)>,
+    pub on_open_promotion_settings: Rc<dyn Fn()>,
+    pub on_open_battery_settings: Rc<dyn Fn()>,
+}
+
 /// What the settings centre may do, and the state it shows.
 #[derive(Clone)]
 pub struct SettingsHost {
@@ -235,6 +281,8 @@ pub struct SettingsHost {
     pub auto_continue: Signal<bool>,
     /// The release channel the phone checks for updates (`Stable` or `Nightly`).
     pub update_channel: Signal<update::UpdateChannel>,
+    /// Whether What's New opens automatically after stable updates.
+    pub show_whats_new_after_update: Signal<bool>,
     /// The connected runtime's label, when there is one.
     pub runtime: Signal<Option<SharedString>>,
     /// The runtimes this phone saved.
@@ -242,6 +290,8 @@ pub struct SettingsHost {
     /// Android virtual-screen phone control host (present on Android API >= 30).
     #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
     pub phone_control: Option<PhoneControlSettingsHost>,
+    /// Android Live Updates / Fluid Cloud settings host (present on Android).
+    pub live_updates: Option<LiveUpdatesSettingsHost>,
     pub on_appearance: Rc<dyn Fn(Appearance)>,
     pub on_language: Rc<dyn Fn(copy::LanguagePreference)>,
     pub on_haptics: Rc<dyn Fn(bool)>,
@@ -258,6 +308,8 @@ pub struct SettingsHost {
     pub on_show_reasoning: Rc<dyn Fn(bool)>,
     pub on_auto_continue: Rc<dyn Fn(bool)>,
     pub on_update_channel: Rc<dyn Fn(update::UpdateChannel)>,
+    pub on_show_whats_new_after_update: Rc<dyn Fn(bool)>,
+    pub on_open_whats_new: Rc<dyn Fn()>,
     pub on_install_update: Rc<dyn Fn(&str)>,
     pub on_disconnect: Rc<dyn Fn()>,
     pub on_reconnect: Rc<dyn Fn()>,
@@ -1516,7 +1568,7 @@ fn notifications_page(host: SettingsHost) -> impl IntoElement {
         )
         .into_element(),
     );
-    view()
+    let mut container = view()
         .w_full()
         .flex_col()
         .gap(px(CARD_GAP))
@@ -1526,7 +1578,330 @@ fn notifications_page(host: SettingsHost) -> impl IntoElement {
             "Category switches stay off while notifications are disabled.",
             "关闭通知后，分类开关会保持不可操作。",
             "關閉通知後，分類開關會保持不可操作。",
-        )))
+        )));
+
+    if let Some(live) = host.live_updates.clone() {
+        let sys = live.system_status;
+        let live_enabled = live.enabled;
+        let lock_details_allowed = signal(master.get_untracked() && live_enabled.get_untracked());
+        effect(move || {
+            lock_details_allowed.set(master.get() && live_enabled.get());
+        });
+
+        let section_title = move || {
+            sys.with(|s| {
+                let base = if s.supports_promoted {
+                    match s.oem_brand.as_str() {
+                        "color_os" | "realme_ui" => copy::text(
+                            "Fluid Cloud & lock screen",
+                            "流体云与锁屏实时状态",
+                            "流體雲與鎖定畫面即時狀態",
+                        ),
+                        "oxygen_os" => copy::text(
+                            "Live Alerts & lock screen",
+                            "流体云与锁屏实时状态",
+                            "流體雲與鎖定畫面即時狀態",
+                        ),
+                        _ => copy::text(
+                            "Live updates & lock screen",
+                            "实时更新与锁屏状态",
+                            "即時更新與鎖定畫面狀態",
+                        ),
+                    }
+                } else {
+                    copy::text(
+                        "Live lock screen status",
+                        "锁屏实时状态卡片",
+                        "鎖定畫面即時狀態卡片",
+                    )
+                };
+                if s.rom_badge.is_empty() {
+                    base.to_owned()
+                } else {
+                    format!("{base} · {}", s.rom_badge)
+                }
+            })
+        };
+
+        let mut live_rows: Vec<AnyElement> = vec![
+            toggle_row(
+                copy::text("Live status card", "实时状态卡片", "即時狀態卡片"),
+                copy::text(
+                    "Show active sessions, live timer, and approvals in the status pill and lock screen",
+                    "在灵动岛 / 流体云胶囊与锁屏展示运行中会话、实时计时与快捷审批",
+                    "在狀態膠囊與鎖定畫面顯示執行中工作階段、即時計時與快速核准",
+                ),
+                live.enabled,
+                live.on_set_enabled.clone(),
+                Some(master),
+            )
+            .into_element(),
+            divider().into_element(),
+            toggle_row(
+                copy::text(
+                    "Show details on lock screen",
+                    "锁屏显示详细内容",
+                    "鎖定畫面顯示詳細內容",
+                ),
+                copy::text(
+                    "When off, hides session titles and quick approval buttons while locked",
+                    "关闭后，锁屏仅显示计数并隐藏会话标题与快捷审批按钮",
+                    "關閉後，鎖定畫面僅顯示計數並隱藏工作階段標題與核准按鈕",
+                ),
+                live.lock_screen_details,
+                live.on_set_lock_screen_details.clone(),
+                Some(lock_details_allowed),
+            )
+            .into_element(),
+        ];
+
+        let on_open_perm = live.on_open_promotion_settings.clone();
+        live_rows.push(divider().into_element());
+        live_rows.push(
+            button()
+                .w_full()
+                .min_h(px(ROW_MIN))
+                .px(px(16.0))
+                .py(px(9.0))
+                .flex_row()
+                .items_center()
+                .gap(px(12.0))
+                .active(|style| style.opacity(0.8))
+                .on_press(move || on_open_perm())
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex_col()
+                        .gap(px(3.0))
+                        .child(
+                            text(move || {
+                                sys.with(|s| {
+                                    if s.supports_promoted {
+                                        match s.oem_brand.as_str() {
+                                            "color_os" | "realme_ui" => copy::text(
+                                                "Fluid Cloud permission",
+                                                "系统流体云权限",
+                                                "系統流體雲權限",
+                                            ),
+                                            "oxygen_os" => copy::text(
+                                                "Live Alerts permission",
+                                                "系统流体云权限",
+                                                "系統流體雲權限",
+                                            ),
+                                            _ => copy::text(
+                                                "System live updates permission",
+                                                "系统实时更新权限",
+                                                "系統即時更新權限",
+                                            ),
+                                        }
+                                    } else {
+                                        copy::text(
+                                            "System notification settings",
+                                            "系统通知设置",
+                                            "系統通知設定",
+                                        )
+                                    }
+                                })
+                            })
+                            .text_size(px(theme::font_body()))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::foreground),
+                        )
+                        .child(
+                            text(move || {
+                                sys.with(|s| {
+                                    if !s.notifications_granted {
+                                        copy::text(
+                                            "Allow notifications in system settings first",
+                                            "请先在系统设置中开启通知权限",
+                                            "請先在系統設定中開啟通知權限",
+                                        )
+                                    } else if s.supports_promoted && !s.promoted_granted {
+                                        copy::text(
+                                            "Tap to allow status bar capsule and lock screen promotion",
+                                            "点击开启实时更新 / 流体云授权以在顶部胶囊展示",
+                                            "點擊開啟即時更新授權以在頂部膠囊顯示",
+                                        )
+                                    } else if s.supports_promoted {
+                                        copy::text(
+                                            "Promoted ongoing live updates enabled",
+                                            "已开启系统实时更新 / 流体云展示",
+                                            "已開啟系統即時更新展示",
+                                        )
+                                    } else {
+                                        copy::text(
+                                            "Shows ongoing live timer card in shade and lock screen",
+                                            "在通知栏与锁屏展示实时计时卡片（Android 16+ 支持顶部胶囊）",
+                                            "在通知列與鎖定畫面顯示即時卡片（Android 16+ 支援頂部膠囊）",
+                                        )
+                                    }
+                                })
+                            })
+                            .text_size(px(theme::font_micro()))
+                            .text_color(subtitle_text),
+                        ),
+                )
+                .child(
+                    text(move || {
+                        sys.with(|s| {
+                            if !s.notifications_granted
+                                || (s.supports_promoted && !s.promoted_granted)
+                            {
+                                copy::text("Enable", "去开启", "去開啟").to_owned()
+                            } else if s.supports_promoted {
+                                copy::text("Enabled", "已开启", "已開啟").to_owned()
+                            } else {
+                                copy::text("Manage", "管理", "管理").to_owned()
+                            }
+                        })
+                    })
+                    .flex_shrink_0()
+                    .text_size(px(theme::font_caption()))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(move || {
+                        sys.with(|s| {
+                            if !s.notifications_granted
+                                || (s.supports_promoted && !s.promoted_granted)
+                            {
+                                theme::primary()
+                            } else {
+                                subtle_text()
+                            }
+                        })
+                    }),
+                )
+                .child(
+                    svg(icon(include_str!("../../assets/icons/chevron-right.svg")))
+                        .w(px(theme::ICON_SM))
+                        .h(px(theme::ICON_SM))
+                        .flex_shrink_0()
+                        .text_color(subtle_icon),
+                )
+                .into_element(),
+        );
+
+        let on_open_battery = live.on_open_battery_settings.clone();
+        live_rows.push(divider().into_element());
+        live_rows.push(
+            button()
+                .w_full()
+                .min_h(px(ROW_MIN))
+                .px(px(16.0))
+                .py(px(9.0))
+                .flex_row()
+                .items_center()
+                .gap(px(12.0))
+                .active(|style| style.opacity(0.8))
+                .on_press(move || on_open_battery())
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex_col()
+                        .gap(px(3.0))
+                        .child(
+                            text(copy::text(
+                                "Background real-time sync",
+                                "后台实时同步",
+                                "背景即時同步",
+                            ))
+                            .text_size(px(theme::font_body()))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::foreground),
+                        )
+                        .child(
+                            text(move || {
+                                sys.with(|s| {
+                                    let is_oplus = matches!(
+                                        s.oem_brand.as_str(),
+                                        "color_os" | "oxygen_os" | "realme_ui"
+                                    );
+                                    if !s.battery_unrestricted {
+                                        if is_oplus {
+                                            copy::text(
+                                                "Allow unrestricted battery so the system does not freeze Fluid Cloud sync",
+                                                "防止系统后台冻结导致灵动岛与流体云数据滞后，建议设为无限制",
+                                                "防止系統背景凍結導致即時膠囊資料延遲，建議設為無限制",
+                                            )
+                                        } else {
+                                            copy::text(
+                                                "Allow unrestricted battery usage so live updates stay synced in background",
+                                                "关闭电池优化限制，避免后台断连导致实时卡片数据不同步",
+                                                "關閉電池最佳化限制，避免背景斷線導致即時卡片資料不同步",
+                                            )
+                                        }
+                                    } else if is_oplus {
+                                        copy::text(
+                                            "Battery unrestricted · tap to check full background activity",
+                                            "已忽略电池优化 · 可点此检查「允许完全后台行为」",
+                                            "已忽略電池最佳化 · 可點此檢查「允許完全背景行為」",
+                                        )
+                                    } else {
+                                        copy::text(
+                                            "Unrestricted background sync enabled",
+                                            "已允许后台无限制实时同步",
+                                            "已允許背景無限制即時同步",
+                                        )
+                                    }
+                                })
+                            })
+                            .text_size(px(theme::font_micro()))
+                            .text_color(subtitle_text),
+                        ),
+                )
+                .child(
+                    text(move || {
+                        sys.with(|s| {
+                            if !s.battery_unrestricted {
+                                copy::text("Enable", "去开启", "去開啟").to_owned()
+                            } else {
+                                copy::text("Enabled", "已开启", "已開啟").to_owned()
+                            }
+                        })
+                    })
+                    .flex_shrink_0()
+                    .text_size(px(theme::font_caption()))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(move || {
+                        sys.with(|s| {
+                            if !s.battery_unrestricted {
+                                theme::primary()
+                            } else {
+                                subtle_text()
+                            }
+                        })
+                    }),
+                )
+                .child(
+                    svg(icon(include_str!("../../assets/icons/chevron-right.svg")))
+                        .w(px(theme::ICON_SM))
+                        .h(px(theme::ICON_SM))
+                        .flex_shrink_0()
+                        .text_color(subtle_icon),
+                )
+                .into_element(),
+        );
+
+        container = container
+            .child(
+                text(section_title)
+                    .w_full()
+                    .pt(px(16.0))
+                    .pb(px(8.0))
+                    .text_size(px(theme::font_caption()))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(subtle_text),
+            )
+            .child(plain_card(live_rows))
+            .child(footer_note(copy::text(
+                "While sessions run in the background, Vibex merges its connection service into the live status card so only one card is shown.",
+                "后台运行时会将保活连接与实时状态合并为单张卡片，避免重复通知。",
+                "背景執行時會將保活連線與即時狀態合併為單張卡片，避免重複通知。",
+            )));
+    }
+
+    container
 }
 
 fn device_page(host: SettingsHost) -> impl IntoElement {
@@ -3707,6 +4082,9 @@ fn about_page(host: SettingsHost) -> impl IntoElement {
     let on_install = host.on_install_update.clone();
     let update_channel = host.update_channel;
     let on_update_channel = host.on_update_channel.clone();
+    let show_whats_new_after_update = host.show_whats_new_after_update;
+    let on_show_whats_new_after_update = host.on_show_whats_new_after_update.clone();
+    let on_open_whats_new = host.on_open_whats_new.clone();
     let nightly_enabled = signal(update_channel.get_untracked() == update::UpdateChannel::Nightly);
     let confirm_nightly = signal(false);
     effect(move || {
@@ -3922,10 +4300,27 @@ fn about_page(host: SettingsHost) -> impl IntoElement {
             })
             .into_element(),
             divider().into_element(),
+            toggle_row(
+                copy::text(
+                    "What's new after updates",
+                    "更新后显示新功能提示",
+                    "更新後顯示新功能提示",
+                ),
+                copy::text(
+                    "Show a concise highlight summary on first launch after stable updates.",
+                    "在稳定版更新后首次打开时展示精简新功能亮点与提示。",
+                    "在穩定版更新後首次開啟時顯示精簡新功能亮點與提示。",
+                ),
+                show_whats_new_after_update,
+                on_show_whats_new_after_update,
+                None,
+            )
+            .into_element(),
+            divider().into_element(),
             nav_row(
-                copy::text("Release notes", "发布说明", "發佈說明"),
+                copy::text("Release notes", "更新亮点与发布说明", "更新亮點與發佈說明"),
                 icon(include_str!("../../assets/icons/history.svg")),
-                || open_url(update::releases_page()),
+                move || on_open_whats_new(),
             )
             .into_element(),
         ]))
@@ -4763,10 +5158,12 @@ mod tablet_tests {
             show_reasoning: signal(true),
             auto_continue: signal(false),
             update_channel: signal(update::UpdateChannel::Stable),
+            show_whats_new_after_update: signal(true),
             runtime: signal(None),
             saved: signal(Vec::new()),
             #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
             phone_control: None,
+            live_updates: None,
             on_appearance: Rc::new(|_| {}),
             on_language: Rc::new(|_| {}),
             on_haptics: Rc::new(|_| {}),
@@ -4783,6 +5180,8 @@ mod tablet_tests {
             on_show_reasoning: Rc::new(|_| {}),
             on_auto_continue: Rc::new(|_| {}),
             on_update_channel: Rc::new(|_| {}),
+            on_show_whats_new_after_update: Rc::new(|_| {}),
+            on_open_whats_new: noop.clone(),
             on_install_update: Rc::new(|_| {}),
             on_disconnect: noop.clone(),
             on_reconnect: noop.clone(),

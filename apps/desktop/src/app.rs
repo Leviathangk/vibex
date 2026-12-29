@@ -32,7 +32,7 @@ mod composer_rephrase;
 mod speech_host;
 use composer_rephrase::ComposerRephrase;
 #[path = "inline_tokens.rs"]
-mod inline_tokens;
+pub(crate) mod inline_tokens;
 #[path = "message_schedule.rs"]
 mod message_schedule;
 use message_schedule::{MessageSchedule, MessageScheduleEditor, MessageScheduleTarget};
@@ -409,6 +409,8 @@ mod sidebar_org;
 mod sidebar_render;
 mod timeline_render;
 mod timeline_surface_state;
+pub mod ui_driver;
+mod whats_new_wiring;
 mod workbench_init;
 #[allow(unused_imports)]
 pub(in crate::app) use helpers_layout_composer::*;
@@ -1015,6 +1017,16 @@ pub struct VibexWorkbench {
     ui_surface_forms: BTreeMap<String, vibex_ui::UiSurfaceFormState>,
     ui_surface_selection_handles: BTreeMap<String, ui_surface_card::UiSurfaceSelectionHandles>,
     ui_surface_snapshots: BTreeMap<String, ui_surface_card::UiSurfaceSnapshotEntry>,
+    artifact_pin_store: crate::artifact_pins::ArtifactPinStore,
+    artifact_selected_revision: BTreeMap<String, u32>,
+    artifact_pin_mode: BTreeSet<String>,
+    artifact_active_pin_id: Option<(String, String)>,
+    artifact_pin_input: Entity<InputState>,
+    artifact_show_delta: BTreeSet<String>,
+    file_hover_preview: crate::file_hover_preview::FileHoverPreviewStore,
+    pub(crate) pasted_text_preview: Option<crate::pasted_text_preview::PastedTextPreviewState>,
+    pub(crate) pasted_text_preview_cache: crate::pasted_text_preview::PastedTextPreviewCache,
+    reply_cards: crate::reply_cards::ReplyCardStore,
     ui_surface_html_cache: BTreeMap<String, String>,
     ui_surface_measured_heights: BTreeMap<String, u32>,
     ui_surface_inline_loading: BTreeSet<String>,
@@ -1039,6 +1051,7 @@ pub struct VibexWorkbench {
     settings_snapshot: Option<DesktopUiStateV1>,
     open_settings_on_start: bool,
     settings_view: Entity<FoundationSettings>,
+    pub(crate) whats_new: crate::whats_new_dialog::WhatsNewDesktopState,
     remote_client: Option<DesktopRemoteClient>,
     /// Dedicated lazy local browser service used only to render sandboxed HTML /
     /// MCP App UI surfaces fetched from a paired remote runtime (isolated from
@@ -1286,6 +1299,9 @@ pub struct VibexWorkbench {
     usage_refresh_in_flight: bool,
     forge_hub_view: Entity<crate::forge_hub::ForgeHubView>,
     forge_refresh_in_flight: bool,
+    workflow_flowchart_view: Entity<crate::workflow_flowchart::WorkflowFlowchartView>,
+    workflow_refresh_in_flight: bool,
+    workflow_running_count: usize,
     /// Tracks which retained sidebar NSH pages (`management`, `usage`, `forge`)
     /// were visible on the previous shell render so leaving a page parks its
     /// off-screen reveal handles cleanly before the next visit.

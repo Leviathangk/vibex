@@ -8273,8 +8273,15 @@ async fn dispatch_agent_request_part_1(
         RemoteAgentRequest::BotRpc(mut request) => {
             let is_mutation = request.request.is_mutation();
             let is_peer_action = request.request.is_peer_federation_action();
+            let is_cloud_approval_resolution = matches!(
+                request.request,
+                vibex_core::RemoteBotAction::ResolveCloudAssistantApproval(..)
+                    | vibex_core::RemoteBotAction::ResolveCloudAssistantHandoffConsent(..)
+            );
             let action_class = if is_peer_action {
                 RemoteActionClass::PeerBotCollaborate
+            } else if is_cloud_approval_resolution {
+                RemoteActionClass::ResolvePermission
             } else if is_mutation {
                 RemoteActionClass::MutateAgentSession
             } else {
@@ -12969,7 +12976,8 @@ const MAX_REMOTE_INLINE_ITEM_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
 fn remote_host_local_image_path_and_mime(
     attachment: &vibex_core::MessageAttachment,
 ) -> Option<(PathBuf, String)> {
-    let mime = vibex_core::host_local_image_attachment_mime(attachment)?;
+    let mime = vibex_core::host_local_image_attachment_mime(attachment)
+        .or_else(|| vibex_core::host_local_pasted_text_attachment_mime(attachment))?;
     let uri = attachment.uri.as_deref()?.trim();
     let path = if let Ok(url) = url::Url::parse(uri)
         && url.scheme().eq_ignore_ascii_case("file")
@@ -16506,6 +16514,8 @@ mod tests {
                     name: "Guard Bot".to_string(),
                     slug: format!("guard-bot-{}", bot_id.as_str()),
                     description: String::new(),
+                    backing_kind: Default::default(),
+                    cloud_assistant_account_id: None,
                     template_id: None,
                     avatar: vibex_core::BotAvatar::default(),
                     reply_style: vibex_core::BotReplyStyle::default(),

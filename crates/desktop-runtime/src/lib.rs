@@ -17,6 +17,7 @@ mod bot_live_agent;
 mod bounded_fs;
 mod browser;
 mod catalog;
+pub mod cloud_assistant;
 pub mod composer;
 mod composer_drafts;
 mod compute;
@@ -121,6 +122,7 @@ pub use agent_auth_context::AgentAuthContextService;
 pub use bot::BotHandle;
 pub use bot_live::BotLiveCoPilotRuntime;
 pub use browser::BrowserRuntime;
+pub use cloud_assistant::{CloudAssistantCallbacks, CloudAssistantConnector, CloudAssistantHandle};
 pub use computer::{
     ComputerRuntime, DriverInstallCommand, DriverState, HelperSpawnPolicy, driver_install_command,
     driver_install_pinned_command, driver_upgrade_command,
@@ -5605,6 +5607,7 @@ pub struct DesktopRuntime {
     speech: Arc<vibex_speech::SpeechService>,
     forge: ForgeHandle,
     peer_pool: PeerPoolHandle,
+    cloud_assistants: CloudAssistantHandle,
     /// Computer-use service, its engine helper and its loopback MCP endpoint.
     /// The helper owns the OS grants, so this runtime is the only thing that
     /// may start it.
@@ -6000,8 +6003,23 @@ impl DesktopRuntime {
         bots.set_isolated_test(config.is_isolated_test());
         let forge = ForgeHandle::new(db_path.clone());
         let peer_pool = PeerPoolHandle::new(db_path.clone());
+        let cloud_assistants =
+            CloudAssistantHandle::new(config.home_dir.clone(), db_path.clone(), manager.clone());
+        cloud_assistants.attach_vibex_use(&vibex_use);
+        if let Err(error) = cloud_assistants.sync_plugin_connectors() {
+            tracing::warn!(
+                target: "vibex_cloud_assistant",
+                error_code = %error.code,
+                "Initial plugin Cloud Assistant connector sync failed: {}",
+                error.message
+            );
+        }
         bots.attach_forge(forge.clone());
         bots.attach_peer_pool(peer_pool.clone());
+        bots.attach_cloud_assistants(cloud_assistants.clone());
+        if !config.is_isolated_test() {
+            cloud_assistants.start_background_sync();
+        }
         let plugin_hook_dispatcher = PluginLifecycleHookDispatcher::new(
             config.home_dir.clone(),
             db_path.clone(),
@@ -6024,7 +6042,9 @@ impl DesktopRuntime {
         )>::new());
         {
             let sink = Arc::clone(&plugin_change_cell);
+            let cloud_assistants_for_plugins = cloud_assistants.clone();
             vibex_use.attach_plugin_change_observer(Arc::new(move |event| {
+                let _ = cloud_assistants_for_plugins.sync_plugin_connectors();
                 if let Some((events, gateway)) = sink.get() {
                     let _ = events.send(DesktopEvent::PluginsChanged(event.clone()));
                     let _ = gateway.publish_plugin_invalidation(&event);
@@ -6033,9 +6053,11 @@ impl DesktopRuntime {
         }
         struct DesktopRemotePluginChangeObserver {
             sink: Arc<std::sync::OnceLock<(broadcast::Sender<DesktopEvent>, RemoteGateway)>>,
+            cloud_assistants: CloudAssistantHandle,
         }
         impl vibex_remote::RemotePluginChangeObserver for DesktopRemotePluginChangeObserver {
             fn on_plugin_changed(&self, event: vibex_core::RemotePluginChangedEvent) {
+                let _ = self.cloud_assistants.sync_plugin_connectors();
                 if let Some((events, gateway)) = self.sink.get() {
                     let _ = events.send(DesktopEvent::PluginsChanged(event.clone()));
                     let _ = gateway.publish_plugin_invalidation(&event);
@@ -6141,6 +6163,7 @@ impl DesktopRuntime {
             .with_plugin_home_dir(config.home_dir.clone())
             .with_plugin_change_observer(Arc::new(DesktopRemotePluginChangeObserver {
                 sink: Arc::clone(&plugin_change_cell),
+                cloud_assistants: cloud_assistants.clone(),
             }))
             .with_timeline_display_settings_source(timeline_display_settings.clone())
             .with_composer_draft_source(composer_drafts.clone());
@@ -6359,6 +6382,7 @@ impl DesktopRuntime {
             speech,
             forge,
             peer_pool,
+            cloud_assistants,
             providers,
             workspace: workspace_handle,
             files,
@@ -7631,10 +7655,25 @@ impl DesktopRuntime {
         let runtime_option_events = self.events.clone();
         let runtime_option_gateway = self.remote.gateway.clone();
         let agent_quota = self.agent_quota.clone();
+        let sidecar_command = self.config.delegation_sidecar_command.clone();
         let skip_host_discovery = cfg!(test) || self.config.is_isolated_test();
         tasks.push(tokio::spawn(async move {
             if skip_host_discovery && !install_managed_adapters {
                 return;
+            }
+            if !skip_host_discovery
+                && let Err(error) = first_start::ensure_dev_fake_agent_if_requested(
+                    &provider_config,
+                    sidecar_command,
+                    &runtime_option_events,
+                    &runtime_option_gateway,
+                )
+            {
+                tracing::warn!(
+                    target: "vibex_desktop",
+                    error_code = %error.code,
+                    "failed to register VIBEX_FAKE_AGENT dev scenario runner"
+                );
             }
             if !skip_host_discovery
                 && let Err(error) = first_start::run_first_start_agent_discovery(
@@ -8037,6 +8076,93 @@ impl DesktopRuntime {
                                     .await;
                             }
                         }
+                    }
+                    Ok(vibex_core::BotEvent::CloudAssistantProactiveMessage {
+                        account_id,
+                        bot_id,
+                        session_id,
+                        preview,
+                        ..
+                    }) => {
+                        let proactive_enabled = bots_for_im_items
+                            .cloud_assistants()
+                            .and_then(|c| c.list_accounts().ok())
+                            .and_then(|list| {
+                                list.into_iter()
+                                    .find(|a| a.account_id == account_id)
+                                    .map(|a| a.receive_proactive)
+                            })
+                            .unwrap_or(true);
+                        if proactive_enabled {
+                            let bot_name = bots_for_im_items
+                                .get_bot(&bot_id)
+                                .ok()
+                                .map(|b| b.name)
+                                .unwrap_or_else(|| "Cloud Assistant".to_string());
+                            let _ = bot_im_channels
+                                .send_cloud_assistant_notice(
+                                    &session_id,
+                                    &format!("{bot_name} · Proactive update"),
+                                    &preview,
+                                )
+                                .await;
+                        }
+                    }
+                    Ok(vibex_core::BotEvent::CloudAssistantApprovalUpdated { ticket })
+                        if ticket.status.is_pending() =>
+                    {
+                        if let Ok(accounts) = bots_for_im_items
+                            .cloud_assistants()
+                            .ok_or(())
+                            .and_then(|c| c.list_accounts().map_err(|_| ()))
+                            && let Some(acc) =
+                                accounts.iter().find(|a| a.account_id == ticket.account_id)
+                            && let Ok(bot) = bots_for_im_items.get_bot(&acc.bot_id)
+                            && let Some(session_id) = bot.home_session_id
+                        {
+                            if ticket.options.is_empty() {
+                                let detail = format!(
+                                    "{}\nOpen {} to complete this action.",
+                                    ticket.title,
+                                    ticket
+                                        .external_url
+                                        .as_deref()
+                                        .unwrap_or(&acc.connector_display_name)
+                                );
+                                let _ = bot_im_channels
+                                    .send_cloud_assistant_notice(
+                                        &session_id,
+                                        &format!("{} · Action needs confirmation", bot.name),
+                                        &detail,
+                                    )
+                                    .await;
+                            } else {
+                                let _ = bot_im_channels
+                                    .send_cloud_assistant_approval_card(
+                                        &session_id,
+                                        &bot.name,
+                                        &ticket,
+                                    )
+                                    .await;
+                            }
+                        }
+                    }
+                    Ok(vibex_core::BotEvent::CloudAssistantHandoffUpdated { handoff })
+                        if handoff.phase
+                            == vibex_core::CloudAssistantHandoffPhase::AwaitingConsent =>
+                    {
+                        let target_name = bots_for_im_items
+                            .get_bot(&handoff.target_bot_id)
+                            .ok()
+                            .map(|b| b.name)
+                            .unwrap_or_else(|| "Cloud Assistant".to_string());
+                        let _ = bot_im_channels
+                            .send_cloud_assistant_handoff_consent_card(
+                                &handoff.source_session_id,
+                                &target_name,
+                                &handoff,
+                            )
+                            .await;
                     }
                     Ok(_) => {}
                     Err(broadcast::error::RecvError::Lagged(_)) => {}
@@ -8763,6 +8889,14 @@ impl DesktopRuntime {
     /// Broadcasts an authoritative plugin change event to connected Remote v2
     /// clients without duplicating local Desktop UI refresh work.
     pub fn publish_remote_plugin_changed(&self, event: &vibex_core::RemotePluginChangedEvent) {
+        if let Err(error) = self.cloud_assistants.sync_plugin_connectors() {
+            tracing::warn!(
+                target: "vibex_cloud_assistant",
+                error_code = %error.code,
+                "Plugin Cloud Assistant connector sync after plugin change failed: {}",
+                error.message
+            );
+        }
         if let Err(error) = self.remote.gateway.publish_plugin_invalidation(event) {
             tracing::warn!(
                 target: "vibex_plugins",
@@ -8902,6 +9036,10 @@ impl DesktopRuntime {
     /// Bot cross-instance worker orchestration.
     pub fn peer_pool(&self) -> PeerPoolHandle {
         self.peer_pool.clone()
+    }
+
+    pub fn cloud_assistants(&self) -> CloudAssistantHandle {
+        self.cloud_assistants.clone()
     }
 
     /// Attaches a host-provided [`PeerRuntimePool`] (such as the desktop
@@ -9814,6 +9952,7 @@ impl DesktopRuntime {
         let mut first_error = None;
         self.agent_updates.shutdown();
         self.peer_pool.shutdown();
+        self.cloud_assistants.shutdown();
         self.operator.stop().await;
         self.im_channels.stop().await;
         let plugin_mcp_proxy = self

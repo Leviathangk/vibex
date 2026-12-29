@@ -30,11 +30,13 @@ use crate::{
 };
 
 use super::{
-    BotDragPayload, BotSidebarSignals, SidebarContextMenuState, SidebarContextTarget,
-    SidebarHoveredRow, bot_activity_timestamp_ms, drag_payload_bot_ids,
+    BotDragPayload, BotSidebarSignals, BotTopicSort, SidebarContextMenuState, SidebarContextTarget,
+    SidebarDropTarget, SidebarHoveredRow, bot_activity_timestamp_ms,
+    drag_payload_bot_ids_for_partition,
     hover_card::{clear_hover_immediately, schedule_hover_clear, schedule_hover_preview},
-    is_bot_topics_expanded, render_inline_tag_pill, section_bot_activity_timestamp_ms,
-    select_bot_range, toggle_bot_selection,
+    is_bot_topics_expanded, is_flat_grouped_multi_instance, render_inline_tag_pill,
+    resolve_bot_row_drop_target, section_bot_activity_timestamp_ms, select_bot_range,
+    toggle_bot_selection,
     topics::{
         CollapsedSubtopicStatus, collapsed_subtopics_status, render_bot_topic_sublist,
         render_mirrored_topic_sublist,
@@ -128,6 +130,9 @@ pub fn resolve_bot_second_line_summary(
                 BotWaitKind::WatchPr => locale.tr("PR watch", "PR 监听", "PR 監聽"),
                 BotWaitKind::CheckBack => locale.tr("Check back", "定时回查", "定時回查"),
                 BotWaitKind::QuotaResume => locale.tr("Quota resume", "额度恢复", "額度恢復"),
+                BotWaitKind::CloudAssistantHandoff => {
+                    locale.tr("Cloud handoff", "云端委派", "雲端委派")
+                }
             }
             .to_string()
         });
@@ -178,6 +183,8 @@ pub(crate) fn render_bot_row(
     snap: &BotSpaceSnapshot,
     now_ms: i64,
     visible_bot_order: Arc<Vec<BotId>>,
+    full_bot_order: Arc<Vec<BotId>>,
+    row_drop_assign_group: Option<Option<String>>,
     valid_group_ids: &HashSet<&str>,
     multi_select_active: bool,
     selected_set: &HashSet<&BotId>,
@@ -396,22 +403,51 @@ pub(crate) fn render_bot_row(
     let bot_id_ctx = s.bot.id.clone();
     let bot_id_ctx_bg = s.bot.id.clone();
     let bot_id_ctx_border = s.bot.id.clone();
+    let bot_id_drop_move = s.bot.id.clone();
+    let bot_id_drop_leave = s.bot.id.clone();
     let b_hover_enter = bridge.clone();
     let b_hover_leave = bridge.clone();
     let b_hover_down = bridge.clone();
     let b_ctx = bridge.clone();
     let b_select = bridge.clone();
     let bot_name_drag = s.bot.name.clone();
+    let is_cloud_assistant = s.bot.backing_kind == vibex_core::BotBackingKind::CloudAssistant;
+    let flat_grouped_mode = is_flat_grouped_multi_instance(snap);
+    let cloud_bot_ids: HashSet<BotId> = snap
+        .statuses
+        .iter()
+        .filter(|st| st.bot.backing_kind == vibex_core::BotBackingKind::CloudAssistant)
+        .map(|st| st.bot.id.clone())
+        .collect();
     let active_target_bot_id = match &snap.target {
         BotSpaceViewTarget::Bot(id) => Some(id.clone()),
         _ => None,
     };
-    let grouped_bot_ids: HashSet<BotId> = snap
+    let valid_bot_group_map: HashMap<BotId, String> = snap
         .bot_group_assignments
         .iter()
         .filter(|(_, gid)| valid_group_ids.contains(gid.as_str()))
-        .map(|(bid, _)| bid.clone())
+        .map(|(bid, gid)| (bid.clone(), gid.clone()))
         .collect();
+    let grouped_bot_ids: HashSet<BotId> = valid_bot_group_map.keys().cloned().collect();
+    let existing_bot_order_move = snap.bot_order.clone();
+    let drag_active_now = signals.drag_active.get();
+    let is_dragging_self = drag_active_now
+        && signals
+            .drag_payload
+            .get_untracked()
+            .is_some_and(|p| p.bot_ids.iter().any(|id| id == &s.bot.id));
+    let drop_after = drag_active_now
+        .then(|| signals.drop_target.get())
+        .flatten()
+        .and_then(|target| match target {
+            SidebarDropTarget::BotRow {
+                target_bot_id,
+                after,
+                ..
+            } if target_bot_id == s.bot.id => Some(after),
+            _ => None,
+        });
 
     let mut row = view()
         .on_layout(move |bounds: &Bounds<Points>| {
@@ -421,6 +457,9 @@ pub(crate) fn render_bot_row(
             }
         })
         .on_mouse_enter(move |ev: &MouseEvent| {
+            if signals.drag_active.get_untracked() {
+                return;
+            }
             signals.set_hovered_row(hover_key_enter.clone());
             let row_center_y =
                 ev.page_position.y.0 - ev.position.y.0 + row_height.get_untracked() * 0.5;
@@ -431,12 +470,57 @@ pub(crate) fn render_bot_row(
                 row_center_y,
             );
         })
-        .on_mouse_move(move |_ev: &MouseEvent| {
+        .on_mouse_move(move |ev: &MouseEvent| {
+            if signals.drag_active.get_untracked() {
+                if let Some(payload) = signals.drag_payload.get_untracked() {
+                    if !flat_grouped_mode && payload.is_cloud_assistant != is_cloud_assistant {
+                        if matches!(
+                            signals.drop_target.get_untracked(),
+                            Some(SidebarDropTarget::BotRow {
+                                ref target_bot_id, ..
+                            }) if target_bot_id == &bot_id_drop_move
+                        ) {
+                            signals.drop_target.set(None);
+                        }
+                        return;
+                    }
+                    let prefer_after = ev.position.y.0 >= row_height.get_untracked() * 0.5;
+                    let dragged_same_group = match &row_drop_assign_group {
+                        Some(target_gid) => payload
+                            .bot_ids
+                            .iter()
+                            .all(|bid| valid_bot_group_map.get(bid) == target_gid.as_ref()),
+                        None => true,
+                    };
+                    let next = resolve_bot_row_drop_target(
+                        &full_bot_order,
+                        &existing_bot_order_move,
+                        &payload.bot_ids,
+                        &bot_id_drop_move,
+                        row_drop_assign_group.clone(),
+                        dragged_same_group,
+                        prefer_after,
+                        true,
+                    );
+                    if signals.drop_target.get_untracked() != next {
+                        signals.drop_target.set(next);
+                    }
+                }
+                return;
+            }
             signals.set_hovered_row(hover_key_move.clone());
         })
         .on_mouse_leave(move |_ev: &MouseEvent| {
             signals.clear_hovered_row_if(&hover_key_leave);
             schedule_hover_clear(signals, &b_hover_leave);
+            if matches!(
+                signals.drop_target.get_untracked(),
+                Some(SidebarDropTarget::BotRow {
+                    ref target_bot_id, ..
+                }) if target_bot_id == &bot_id_drop_leave
+            ) {
+                signals.drop_target.set(None);
+            }
         })
         .on_context_menu(move |ev: &ContextMenuEvent| {
             clear_hover_immediately(signals, &b_ctx);
@@ -502,7 +586,9 @@ pub(crate) fn render_bot_row(
         .duration(130.0)
         .ease_out();
 
-    if is_paused {
+    if is_dragging_self {
+        row = row.opacity(0.45);
+    } else if is_paused {
         row = row.opacity(0.62);
     }
     if !is_highlighted {
@@ -521,8 +607,15 @@ pub(crate) fn render_bot_row(
             clear_hover_immediately(signals, &b_hover_down);
             let cur_multi = signals.multi_select_mode.get_untracked();
             let cur_selected = signals.selected_bot_ids.get_untracked();
-            let bot_ids = drag_payload_bot_ids(&bot_id_down, cur_multi, &cur_selected);
-            let has_grouped_bot = bot_ids.iter().any(|id| grouped_bot_ids.contains(id));
+            let bot_ids = drag_payload_bot_ids_for_partition(
+                &bot_id_down,
+                cur_multi,
+                &cur_selected,
+                &cloud_bot_ids,
+                !flat_grouped_mode,
+            );
+            let has_grouped_bot =
+                !is_cloud_assistant && bot_ids.iter().any(|id| grouped_bot_ids.contains(id));
             let label = if bot_ids.len() > 1 {
                 locale.tr_fmt(
                     "{count} bots",
@@ -539,6 +632,7 @@ pub(crate) fn render_bot_row(
                 start_x: ev.page_position.x.0,
                 start_y: ev.page_position.y.0,
                 has_grouped_bot,
+                is_cloud_assistant,
             }));
             signals
                 .drag_cursor
@@ -736,13 +830,24 @@ pub(crate) fn render_bot_row(
         ));
     }
 
+    let is_cloud_bot = s.bot.backing_kind == vibex_core::BotBackingKind::CloudAssistant;
+    let show_hover_new_topic = !is_cloud_bot;
+    let show_hover_fold = !is_cloud_bot || topics.len() > 1;
+    let hover_actions_pad = if show_hover_new_topic && show_hover_fold {
+        54.0
+    } else if show_hover_fold {
+        28.0
+    } else {
+        0.0
+    };
+
     main_hit = main_hit.child(av_box).child(
         view()
             .flex_1()
             .min_w(px(0.0))
             .pr(move || {
-                if !multi_select_active && row_hovered.get() {
-                    px(54.0)
+                if !multi_select_active && row_hovered.get() && hover_actions_pad > 0.0 {
+                    px(hover_actions_pad)
                 } else {
                     px(0.0)
                 }
@@ -753,7 +858,7 @@ pub(crate) fn render_bot_row(
     );
     row = row.child(main_hit);
 
-    if !multi_select_active {
+    if !multi_select_active && (show_hover_new_topic || show_hover_fold) {
         let bid_new_topic = s.bot.id.clone();
         let b_new_topic = bridge.clone();
         let bid_toggle = s.bot.id.clone();
@@ -761,60 +866,7 @@ pub(crate) fn render_bot_row(
         row = row.child(when(
             move || row_hovered.get(),
             move || {
-                let bid_new = bid_new_topic.clone();
-                let b_new = b_new_topic.clone();
-                let bid_fold = bid_toggle.clone();
-                let mut fold_btn = button()
-                    .on_press(move || {
-                        signals.close_menus();
-                        signals.toggle_bot_topics(&bid_fold, topics_expanded);
-                    })
-                    .h(px(24.0))
-                    .min_w(px(24.0))
-                    .px(px(4.0))
-                    .rounded(px(6.0))
-                    .flex_row()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(3.0))
-                    .cursor_pointer()
-                    .hover(move |st| st.bg(btn_hover_bg));
-
-                if !topics_expanded {
-                    match collapsed_status {
-                        CollapsedSubtopicStatus::NeedsYou => {
-                            fold_btn = fold_btn.child(
-                                view()
-                                    .size(px(6.0))
-                                    .rounded_full()
-                                    .bg(theme.warning)
-                                    .animate_pulse(),
-                            );
-                        }
-                        CollapsedSubtopicStatus::Running => {
-                            fold_btn = fold_btn.child(
-                                view()
-                                    .size(px(6.0))
-                                    .rounded_full()
-                                    .bg(accent_col)
-                                    .animate_pulse(),
-                            );
-                        }
-                        CollapsedSubtopicStatus::None => {}
-                    }
-                }
-
-                fold_btn = fold_btn.child(
-                    svg(if topics_expanded {
-                        icons::chevron_down()
-                    } else {
-                        icons::chevron_right()
-                    })
-                    .size(px(12.5))
-                    .text_color(theme.fg_secondary),
-                );
-
-                view()
+                let mut actions = view()
                     .absolute()
                     .z_index(2)
                     .right(px(8.0))
@@ -822,8 +874,12 @@ pub(crate) fn render_bot_row(
                     .bottom(px(0.0))
                     .flex_row()
                     .items_center()
-                    .gap(px(2.0))
-                    .child(icon_btn(
+                    .gap(px(2.0));
+
+                if show_hover_new_topic {
+                    let bid_new = bid_new_topic.clone();
+                    let b_new = b_new_topic.clone();
+                    actions = actions.child(icon_btn(
                         icons::plus(),
                         24.0,
                         12.5,
@@ -838,13 +894,69 @@ pub(crate) fn render_bot_row(
                                 title: None,
                             });
                         },
-                    ))
-                    .child(fold_btn)
+                    ));
+                }
+
+                if show_hover_fold {
+                    let bid_fold = bid_toggle.clone();
+                    let mut fold_btn = button()
+                        .on_press(move || {
+                            signals.close_menus();
+                            signals.toggle_bot_topics(&bid_fold, topics_expanded);
+                        })
+                        .h(px(24.0))
+                        .min_w(px(24.0))
+                        .px(px(4.0))
+                        .rounded(px(6.0))
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(3.0))
+                        .cursor_pointer()
+                        .hover(move |st| st.bg(btn_hover_bg));
+
+                    if !topics_expanded {
+                        match collapsed_status {
+                            CollapsedSubtopicStatus::NeedsYou => {
+                                fold_btn = fold_btn.child(
+                                    view()
+                                        .size(px(6.0))
+                                        .rounded_full()
+                                        .bg(theme.warning)
+                                        .animate_pulse(),
+                                );
+                            }
+                            CollapsedSubtopicStatus::Running => {
+                                fold_btn = fold_btn.child(
+                                    view()
+                                        .size(px(6.0))
+                                        .rounded_full()
+                                        .bg(accent_col)
+                                        .animate_pulse(),
+                                );
+                            }
+                            CollapsedSubtopicStatus::None => {}
+                        }
+                    }
+
+                    fold_btn = fold_btn.child(
+                        svg(if topics_expanded {
+                            icons::chevron_down()
+                        } else {
+                            icons::chevron_right()
+                        })
+                        .size(px(12.5))
+                        .text_color(theme.fg_secondary),
+                    );
+                    actions = actions.child(fold_btn);
+                }
+
+                actions
             },
         ));
     }
 
-    let mut container = view().w_full().gap(px(1.5)).child(row);
+    let mut container = view().relative().w_full().gap(px(1.5)).child(row);
     if topics_expanded {
         container = container.child(render_bot_topic_sublist(
             s,
@@ -859,6 +971,23 @@ pub(crate) fn render_bot_row(
             bridge,
             signals,
         ));
+    }
+    if let Some(after) = drop_after {
+        let mut line = view()
+            .absolute()
+            .z_index(12)
+            .left(px(8.0))
+            .right(px(8.0))
+            .h(px(2.0))
+            .rounded_full()
+            .bg(theme.primary)
+            .pointer_events(PointerEvents::None);
+        line = if after {
+            line.bottom(px(-1.0))
+        } else {
+            line.top(px(-1.0))
+        };
+        container = container.child(line);
     }
     container
 }
@@ -1210,6 +1339,7 @@ pub(crate) fn render_mirrored_bot_row(
     runtime_id: &str,
     s: &BotStatusSnapshot,
     section: &BotRuntimeSectionSnapshot,
+    topic_sort: BotTopicSort,
     now_ms: i64,
     is_search_highlighted: bool,
     show_pin_badge: bool,
@@ -1573,6 +1703,7 @@ pub(crate) fn render_mirrored_bot_row(
             s,
             topics,
             active_session_id,
+            topic_sort,
             section.is_online,
             now_ms,
             accent_col,

@@ -1134,6 +1134,8 @@ fn render_discover_card(
     let icon_uri = resolve_plugin_icon_uri(snap, entry.plugin_id.as_str());
     let fallback_icon = if entry.has_themes {
         icons::palette()
+    } else if entry.category == PluginCategory::BotExtension {
+        icons::bot()
     } else if entry.category == PluginCategory::Connector {
         icons::plug()
     } else {
@@ -1156,7 +1158,9 @@ fn render_discover_card(
     );
 
     let mut chips: Vec<&'static str> = Vec::new();
-    if entry.category == PluginCategory::Connector {
+    if entry.category == PluginCategory::BotExtension {
+        chips.push(locale.tr("Bot Extension", "Bot 扩展", "Bot 擴充"));
+    } else if entry.category == PluginCategory::Connector {
         chips.push(locale.tr("Connector", "连接器", "連接器"));
     }
     if entry.has_native_ui {
@@ -1883,6 +1887,14 @@ fn render_installed_row(
             false,
             theme,
         ));
+    if !plugin.manifest.contributes.cloud_assistants.is_empty() {
+        badges = badges.child(status_pill(
+            locale.tr("Cloud Assistant", "云端助手连接器", "雲端助手連接器"),
+            theme.info,
+            false,
+            theme,
+        ));
+    }
     if plugin.pinned_version.is_some() {
         badges = badges.child(status_pill(
             locale.tr("Pinned", "已锁定版本", "已鎖定版本"),

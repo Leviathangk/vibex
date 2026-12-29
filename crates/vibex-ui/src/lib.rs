@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod agent;
+pub mod artifact_review;
 pub mod async_state;
 pub mod bot;
 pub mod bot_avatar;
@@ -9,6 +10,7 @@ pub mod component_model;
 pub mod component_palette;
 pub mod controller;
 pub mod error_copy;
+pub mod file_preview;
 pub mod files;
 pub mod forge;
 mod generated_tokens;
@@ -23,6 +25,7 @@ pub mod management;
 pub mod markdown;
 pub mod permission_copy;
 pub mod readiness;
+pub mod reply_cards;
 pub mod shell;
 pub mod team;
 pub mod terminal;
@@ -33,21 +36,26 @@ pub mod tool_detail;
 pub mod ui_surface;
 #[cfg(feature = "gpui-component")]
 pub mod wallpaper;
+pub mod whats_new;
 pub mod workflow;
+pub mod workflow_flowchart;
 
 pub use agent::*;
+pub use artifact_review::*;
 pub use async_state::*;
 pub use bot::*;
 pub use component_model::*;
 #[cfg(feature = "gpui-component")]
 pub use component_palette::*;
 pub use controller::*;
+pub use file_preview::*;
 pub use files::*;
 pub use forge::*;
 pub use generated_tokens::*;
 pub use git::*;
 pub use management::*;
 pub use readiness::*;
+pub use reply_cards::*;
 pub use shell::*;
 pub use team::*;
 pub use terminal::*;
@@ -56,7 +64,9 @@ pub use theme_files::*;
 pub use ui_surface::*;
 #[cfg(feature = "gpui-component")]
 pub use wallpaper::*;
+pub use whats_new::*;
 pub use workflow::*;
+pub use workflow_flowchart::*;
 
 /// Canonical structured source used to generate the shared Rust token constants.
 pub const TOKEN_SOURCE_JSON: &str = include_str!("../theme/tokens.json");

@@ -739,6 +739,172 @@ fn composer_queue_previews_clamp_message_text_to_three_lines_outside_edit_mode()
 }
 
 #[test]
+fn composer_queue_inline_document_keeps_attachments_and_tokens_in_one_flow() {
+    let prefix = "另外最近的 commit 我也优化了 Agent UI 的渲染，在普通项目会话中很好用，但在 Bot 会话中会出现：";
+    let suffix = "这种没渲染的情况，帮我支持下 Bot 会话的 Agent UI 优化渲染的适配";
+    let text = format!("{prefix} {suffix}");
+    let offset = prefix.encode_utf16().count() as u32;
+    let image = MessageAttachment {
+        label: "粘贴的图片.png".to_string(),
+        mime_type: Some("image/png".to_string()),
+        uri: Some("/tmp/pasted.png".to_string()),
+        inline_text_offset: Some(offset),
+    };
+
+    let source = super::timeline_surface_state::composer_queue_inline_document(
+        &text,
+        std::slice::from_ref(&image),
+        &[],
+        &[],
+        locale::ResolvedLocale::ZhCn,
+    );
+    assert!(
+        source.contains("会出现： [粘贴的图片\\.png](vibex-queue-attachment:0) 这种没渲染的情况"),
+        "inline image chip should stay in one continuous text flow: {source}"
+    );
+    assert!(!source.contains('\n'));
+
+    // Mentions and literal Markdown syntax stay faithful to the composer:
+    // `@file` and explicit mentions become `vibex-token://` links while `#`
+    // and `*` are escaped and read literally.
+    let mention = VibexUseMention::session(
+        &VibexSessionId::parse("session_lead").unwrap(),
+        Some("@Lead"),
+    );
+    let rich_source = super::timeline_surface_state::composer_queue_inline_document(
+        "Ask @Lead about @src/main.rs\n# keep *literal* `ticks`",
+        &[],
+        &[mention],
+        &[],
+        locale::ResolvedLocale::En,
+    );
+    assert!(
+        rich_source.contains("vibex-token://session"),
+        "mentions should annotate as inline tokens: {rich_source}"
+    );
+    assert!(
+        rich_source.contains("vibex-token://file"),
+        "file references should annotate as inline tokens: {rich_source}"
+    );
+    assert!(
+        rich_source.contains("  \n\\# keep \\*literal\\* \\`ticks\\`"),
+        "newlines stay hard breaks and literal Markdown punctuation stays escaped: {rich_source}"
+    );
+}
+
+#[gpui::test]
+fn composer_queue_inline_content_flows_chip_inline_without_clipping(cx: &mut TestAppContext) {
+    struct QueuePreviewProbe {
+        workbench: Entity<VibexWorkbench>,
+        width: f32,
+        text: String,
+        attachments: Vec<MessageAttachment>,
+        measured_height: Rc<Cell<f32>>,
+    }
+
+    impl Render for QueuePreviewProbe {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let content = self.workbench.update(cx, |this, cx| {
+                this.render_composer_queue_inline_content(
+                    42,
+                    &self.text,
+                    &self.attachments,
+                    &[],
+                    cx,
+                )
+            });
+            let measured_height = self.measured_height.clone();
+            div()
+                .w(px(self.width))
+                .on_prepaint(move |bounds, _, _| {
+                    measured_height.set(f32::from(bounds.size.height));
+                })
+                .child(content)
+        }
+    }
+
+    cx.update(gpui_component::init);
+    let measure = |cx: &mut TestAppContext,
+                   width: f32,
+                   text: String,
+                   attachments: Vec<MessageAttachment>|
+     -> f32 {
+        let measured = Rc::new(Cell::new(0.0));
+        let measured_for_view = measured.clone();
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let workbench = cx.new(|cx| {
+                VibexWorkbench::with_initial_state(
+                    None,
+                    DesktopUiStateV1::default(),
+                    None,
+                    window,
+                    cx,
+                )
+            });
+            let probe = cx.new(|_| QueuePreviewProbe {
+                workbench,
+                width,
+                text,
+                attachments,
+                measured_height: measured_for_view,
+            });
+            gpui_component::Root::new(probe, window, cx)
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        measured.get()
+    };
+
+    // 1. A single line with an inline image chip stays strictly within one
+    //    21px line height (the old 24px flex-wrap chip inflated every line).
+    let single_prefix = "Look at";
+    let single_img = MessageAttachment {
+        label: "shot.png".to_string(),
+        mime_type: Some("image/png".to_string()),
+        uri: None,
+        inline_text_offset: Some(single_prefix.encode_utf16().count() as u32),
+    };
+    let single_height = measure(
+        cx,
+        520.0,
+        format!("{single_prefix} please"),
+        vec![single_img],
+    );
+    assert!(
+        (single_height - COMPOSER_QUEUE_PREVIEW_LINE_HEIGHT).abs() <= 1.0,
+        "single-line queue preview with inline chip should match one 21px line, got {single_height}"
+    );
+
+    // 2. When the prefix before a chip wraps onto line 2 with plenty of space
+    //    left on line 2, the chip flows inline on line 2 instead of being
+    //    pushed to line 3.
+    let wrapped_prefix =
+        "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho:";
+    let wrapped_img = MessageAttachment {
+        label: "shot.png".to_string(),
+        mime_type: Some("image/png".to_string()),
+        uri: None,
+        inline_text_offset: Some(wrapped_prefix.encode_utf16().count() as u32),
+    };
+    let wrapped_height = measure(cx, 460.0, format!("{wrapped_prefix} ok"), vec![wrapped_img]);
+    assert!(
+        wrapped_height > COMPOSER_QUEUE_PREVIEW_LINE_HEIGHT + 1.0
+            && wrapped_height <= COMPOSER_QUEUE_PREVIEW_LINE_HEIGHT * 2.0 + 1.0,
+        "wrapped prefix + inline chip + short tail should fit on 2 lines (<= 43px), got {wrapped_height}"
+    );
+
+    // 3. Long drafts clamp cleanly to the 3-line (63px) scroll viewport.
+    let long_text = "line one\nline two\nline three\nline four\nline five".to_string();
+    let clamped_height = measure(cx, 460.0, long_text, Vec::new());
+    assert!(
+        (clamped_height - COMPOSER_QUEUE_PREVIEW_MAX_HEIGHT).abs() <= 1.0,
+        "long queue preview should clamp to 63px, got {clamped_height}"
+    );
+}
+
+#[test]
 fn expanded_composer_enter_inserts_a_newline_and_send_stays_button_driven() {
     let source = crate::app::app_source();
     let subscriptions = source
@@ -6649,13 +6815,25 @@ fn image_editor_is_limited_to_unsent_composer_attachments() {
         .map(|(_, body)| body)
         .expect("sent attachment preview action should remain inspectable");
 
+    let message_preview = source
+        .split_once("    fn open_message_attachment_preview(")
+        .and_then(|(_, tail)| tail.split_once("\n    fn open_attachment_preview("))
+        .map(|(body, _)| body)
+        .expect("sent attachment preview helper should remain inspectable");
+
     assert!(composer.contains("this.open_attachment_preview("));
     assert!(composer.contains("true,"));
     assert!(timeline.contains("this.open_message_attachment_preview(attachment, window, cx)"));
     // A sent message's picture is never editable, however it reached the
     // message: another client's bytes are not the composer's unsent draft.
     assert!(
-        timeline.contains("self.open_attachment_preview(composer_attachment, false, window, cx)")
+        message_preview
+            .contains("self.open_message_attachment_preview_without_window(attachment, cx)")
+    );
+    assert!(
+        message_preview.contains(
+            "self.open_attachment_preview_without_window(composer_attachment, false, cx)"
+        )
     );
 }
 
@@ -8862,27 +9040,47 @@ fn ssh_provisioning_worker_is_wired_into_the_workbench() {
     assert!(source.contains("fn ssh_runtime_compatibility("));
     assert!(source.contains("compat::evaluate"));
     assert!(source.contains("runtime_compatibility"));
-    assert!(source.contains("runtime-detail-update"));
-    assert!(source.contains("start_ssh_runtime_upgrade(profile_id.clone()"));
-    assert!(source.contains("runtime-upgrade-policy-notify"));
-    assert!(source.contains("runtime-upgrade-confirm"));
-    assert!(source.contains("SshUpgradePolicy"));
-    assert!(source.contains("runtime-macos-lifecycle-agent"));
-    assert!(source.contains("connections-diagnostic-copy"));
-    assert!(source.contains("connections-diagnostic-log-command"));
-    assert!(source.contains("connections-diagnostic-view-log"));
+    let runtime_manager_ui =
+        include_str!("../../../../../crates/vibex-topbar-ui/src/runtime_manager.rs");
+    let connections_ui =
+        include_str!("../../../../../crates/vibex-settings-ui/src/sections_connections.rs");
+    let modals_ui = include_str!("../../../../../crates/vibex-settings-ui/src/modals.rs");
+    assert!(runtime_manager_ui.contains("detail.show_update_runtime"));
+    assert!(runtime_manager_ui.contains("DetailInlineMode::Upgrade"));
+    assert!(runtime_manager_ui.contains("RuntimeManagerCommand::ConfirmUpgradeSsh("));
+    assert!(connections_ui.contains("SettingsCommand::ConnectionsUpdateSshRuntime("));
+    assert!(source.contains("RuntimeManagerCommand::ConfirmUpgradeSsh(runtime_id) =>"));
+    assert!(source.contains("self.start_ssh_runtime_upgrade(profile.id, cx)"));
+    assert!(source.contains("wb.start_ssh_runtime_upgrade(profile_id, cx)"));
+    assert!(runtime_manager_ui.contains("RuntimeManagerCommand::SetSshUpgradePolicy"));
+    assert!(source.contains("RuntimeManagerCommand::SetSshUpgradePolicy"));
+    assert!(source.contains("SshUpgradePolicy::Notify"));
+    assert!(runtime_manager_ui.contains("RuntimeManagerCommand::SetMacosLifecycle"));
+    assert!(source.contains("RuntimeManagerCommand::SetMacosLifecycle"));
+    assert!(source.contains("SshMacOsLifecycle::LaunchAgent"));
+    assert!(modals_ui.contains("prov.diagnostic_summary"));
+    assert!(modals_ui.contains("prov.diagnostic_log_command"));
+    assert!(modals_ui.contains("prov.log_copy_text"));
+    assert!(modals_ui.contains("SettingsCommand::ConnectionsRequestSshLog("));
+    assert!(connections_ui.contains("SettingsCommand::ConnectionsRequestSshLog("));
     assert!(source.contains("fn request_ssh_log("));
     assert!(source.contains("connection_diagnostic_title"));
     assert!(source.contains("remote_os"));
     assert!(source.contains("diagnose_with_platform"));
     assert!(source.contains("fn uninstall_ssh_runtime("));
     assert!(source.contains("fn remove_ssh_profile_for_runtime("));
-    assert!(source.contains("runtime-detail-uninstall"));
-    assert!(source.contains("runtime-uninstall-confirm"));
-    assert!(source.contains("connections-add-wsl"));
-    assert!(source.contains("connections-bootstrap"));
-    assert!(source.contains("connections-wsl-connect"));
-    assert!(source.contains("runtime-detail-edit"));
+    assert!(runtime_manager_ui.contains("detail.can_uninstall_ssh"));
+    assert!(runtime_manager_ui.contains("RuntimeManagerCommand::ConfirmUninstallSsh"));
+    assert!(source.contains("RuntimeManagerCommand::ConfirmUninstallSsh"));
+    assert!(modals_ui.contains("SettingsCommand::ConnectionsUninstallSshRuntime"));
+    assert!(connections_ui.contains("ActiveSettingsModal::ConnectionsAddWsl"));
+    assert!(connections_ui.contains("ActiveSettingsModal::ConnectionsBootstrapSsh"));
+    assert!(modals_ui.contains("SettingsCommand::ConnectionsGenerateBootstrap"));
+    assert!(modals_ui.contains("SettingsCommand::ConnectionsConnectWsl"));
+    assert!(source.contains("SettingsCommand::ConnectionsConnectWsl"));
+    assert!(runtime_manager_ui.contains("RuntimeManagerCommand::EditSshProfile("));
+    assert!(connections_ui.contains("SettingsCommand::ConnectionsOpenEditSsh("));
+    assert!(source.contains("RuntimeManagerCommand::EditSshProfile(runtime_id) =>"));
     assert!(source.contains("runtime-edit-save"));
 }
 
@@ -9830,7 +10028,7 @@ fn rc_import_offers_a_confirmed_local_migration() {
     let source = crate::app::app_source();
     let handler = source
         .split_once("SettingsCommand::ImportRcData =>")
-        .and_then(|(_, tail)| tail.split_once("SettingsCommand::OpenDataDirectory =>"))
+        .and_then(|(_, tail)| tail.split_once("SettingsCommand::ClearDiagnosticData =>"))
         .map(|(body, _)| body)
         .expect("ImportRcData command handler should remain inspectable");
     assert!(handler.contains("wb.begin_rc_import(cx)"));

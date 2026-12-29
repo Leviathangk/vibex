@@ -56,10 +56,10 @@ use crate::{
         ComposerHistoryState, ComposerPopoverMode, INLINE_ATTACHMENT_MAX_PILL_WIDTH,
         INLINE_ATTACHMENT_MIN_PILL_WIDTH, INLINE_ATTACHMENT_OVERLAY_BLEED_X,
         apply_mention_insertion, composer_attachment_key, detect_composer_popover,
-        filter_mention_candidates, filter_slash_commands, layout_inline_composer_attachments,
-        render_composer_action_buttons, render_composer_queue_tray,
-        render_inline_composer_attachments_overlay, render_mention_popover_card,
-        render_slash_popover_card,
+        filter_cloud_slash_commands, filter_mention_candidates, filter_slash_commands,
+        layout_inline_composer_attachments, render_composer_action_buttons,
+        render_composer_queue_tray, render_inline_composer_attachments_overlay,
+        render_mention_popover_card, render_slash_popover_card,
     },
     controls::{
         badge_pill, direct_topic_display_title, format_message_count, format_session_timestamp,
@@ -3775,6 +3775,7 @@ fn derive_direct_avatar_behavior_with_session_state(
 #[derive(Clone, PartialEq)]
 struct DirectHeaderMemo {
     bot_id: BotId,
+    is_cloud_assistant: bool,
     name: String,
     avatar: BotAvatar,
     expression: BotExpressionState,
@@ -3799,6 +3800,13 @@ struct DirectHeaderMemo {
     theme: SpaceTheme,
 }
 
+#[derive(Clone, PartialEq)]
+struct CloudComposerMeta {
+    service_name: String,
+    image_input: bool,
+    cancel_turn: bool,
+}
+
 fn is_btw_command(trimmed: &str) -> bool {
     let bytes = trimmed.as_bytes();
     bytes.len() >= 5
@@ -3817,6 +3825,8 @@ struct DirectComposerStyleMemo {
 struct ComposerQueueTrayMemo {
     scope_key: String,
     items: Vec<BotComposerQueueItem>,
+    known_entities: Vec<KnownInlineEntity>,
+    bot_visuals: Vec<BotTokenVisual>,
     paused: bool,
     steering_queue_id: Option<u64>,
     content_max_w: Length,
@@ -3847,10 +3857,14 @@ fn direct_composer_queue_tray_memo(
     if items.is_empty() {
         return None;
     }
+    let (known_entities, bot_visuals) =
+        build_referenced_inline_context(snap, items.iter().map(|item| item.text.as_str()));
     Some(ComposerQueueTrayMemo {
         paused: snap.is_queue_paused(&scope_key),
         steering_queue_id: snap.steering_queue_item_id(&scope_key),
         items: items.to_vec(),
+        known_entities,
+        bot_visuals,
         scope_key,
         content_max_w: content_max_w_length(&snap.appearance),
         locale: snap.locale,
@@ -3871,9 +3885,13 @@ fn room_composer_queue_tray_memo(
     if items.is_empty() {
         return None;
     }
+    let (known_entities, bot_visuals) =
+        build_referenced_inline_context(snap, items.iter().map(|item| item.text.as_str()));
     Some(ComposerQueueTrayMemo {
         scope_key: room_scope_key.to_string(),
         items: items.to_vec(),
+        known_entities,
+        bot_visuals,
         paused: snap.is_queue_paused(room_scope_key),
         steering_queue_id: snap.steering_queue_item_id(room_scope_key),
         content_max_w: content_max_w_length(&snap.appearance),
@@ -3923,11 +3941,13 @@ enum DirectStreamEntry {
         text: String,
         attachments: Vec<MessageAttachment>,
         reaction: Option<String>,
+        origin_badge: Option<String>,
         ts_ms: i64,
     },
     AgentMessage {
         item_id: String,
         text: String,
+        origin_badge: Option<String>,
         ts_ms: i64,
     },
     BotBubble {
@@ -3976,6 +3996,11 @@ enum DirectStreamEntry {
         consensus: Option<vibex_core::PeerConsensusProposal>,
         ts_ms: i64,
     },
+    CloudAssistantHandoffCard {
+        item_id: String,
+        card: Box<vibex_core::CloudAssistantHandoffCardPayload>,
+        ts_ms: i64,
+    },
     Elicitation {
         request: ElicitationRequest,
         resolution: Option<ElicitationResolution>,
@@ -4006,6 +4031,9 @@ impl DirectStreamEntry {
             Self::AvatarUpdated { item_id, .. } => format!("avatar:{item_id}"),
             Self::LiveCoPilotSummary { item_id, .. } => format!("live:{item_id}"),
             Self::PeerCollaborationCard { item_id, .. } => format!("peer-collab:{item_id}"),
+            Self::CloudAssistantHandoffCard { item_id, .. } => {
+                format!("cloud-handoff:{item_id}")
+            }
             Self::Elicitation { request, .. } => format!("elicit:{}", request.id),
             Self::Error { item_id, .. } => format!("err:{item_id}"),
         }
@@ -4025,6 +4053,7 @@ impl DirectStreamEntry {
             | Self::AvatarUpdated { .. }
             | Self::LiveCoPilotSummary { .. }
             | Self::PeerCollaborationCard { .. }
+            | Self::CloudAssistantHandoffCard { .. }
             | Self::Error { .. } => DirectEntryKind::System,
         }
     }
@@ -4040,6 +4069,7 @@ impl DirectStreamEntry {
             | Self::AvatarUpdated { ts_ms, .. }
             | Self::LiveCoPilotSummary { ts_ms, .. }
             | Self::PeerCollaborationCard { ts_ms, .. }
+            | Self::CloudAssistantHandoffCard { ts_ms, .. }
             | Self::Elicitation { ts_ms, .. }
             | Self::Error { ts_ms, .. } => *ts_ms,
         }
@@ -4082,10 +4112,12 @@ fn direct_banners_memo(
     let status = snap.statuses.iter().find(|s| s.bot.id == *bot_id)?;
     let bot = &status.bot;
     let active_session_id = snap.active_session_id_for(bot_id);
-    let has_soul_drift = snap
-        .direct_memory
-        .as_ref()
-        .is_some_and(|m| m.soul_drift.is_some());
+    let is_cloud_assistant = bot.backing_kind == vibex_core::BotBackingKind::CloudAssistant;
+    let has_soul_drift = !is_cloud_assistant
+        && snap
+            .direct_memory
+            .as_ref()
+            .is_some_and(|m| m.soul_drift.is_some());
 
     let fresh_chat_undo = snap
         .direct_undo_previous_home_session_id
@@ -4376,18 +4408,48 @@ fn direct_stream_memo(
                     TimelinePayload::UserMessage(msg) => {
                         let item_id = item.id.as_str().to_string();
                         let reaction = user_reactions.get(item_id.as_str()).cloned();
+                        let origin_badge = item
+                            .provider_correlation_id
+                            .as_deref()
+                            .and_then(vibex_core::decode_cloud_message_origin)
+                            .and_then(|(origin, label)| match origin {
+                                vibex_core::CloudAssistantMessageOrigin::ExternalApp => {
+                                    let svc = label.unwrap_or_else(|| "Cloud".to_string());
+                                    Some(snap.locale.tr_fmt(
+                                        "Via {service}",
+                                        "来自 {service}",
+                                        "來自 {service}",
+                                        &[("service", svc)],
+                                    ))
+                                }
+                                _ => None,
+                            });
                         entries.push(DirectStreamEntry::UserMessage {
                             item_id,
                             text: msg.text.clone(),
                             attachments: msg.attachments.clone(),
                             reaction,
+                            origin_badge,
                             ts_ms,
                         });
                     }
                     TimelinePayload::AgentMessage(msg) => {
+                        let origin_badge = item
+                            .provider_correlation_id
+                            .as_deref()
+                            .and_then(vibex_core::decode_cloud_message_origin)
+                            .and_then(|(origin, _)| match origin {
+                                vibex_core::CloudAssistantMessageOrigin::CloudProactive => Some(
+                                    snap.locale
+                                        .tr("Proactive update", "主动消息", "主動訊息")
+                                        .to_string(),
+                                ),
+                                _ => None,
+                            });
                         entries.push(DirectStreamEntry::AgentMessage {
                             item_id: item.id.as_str().to_string(),
                             text: msg.text.clone(),
+                            origin_badge,
                             ts_ms,
                         });
                     }
@@ -4462,6 +4524,17 @@ fn direct_stream_memo(
                                     linked_pr_url,
                                     turns: matched_del.map(|d| d.turns.clone()).unwrap_or_default(),
                                     consensus: matched_del.and_then(|d| d.consensus.clone()),
+                                    ts_ms,
+                                });
+                            } else if event.kind == BotTimelineEventKind::CloudAssistantHandoffCard
+                                && let Some(detail) = event.detail.as_deref()
+                                && let Ok(card) = serde_json::from_str::<
+                                    vibex_core::CloudAssistantHandoffCardPayload,
+                                >(detail)
+                            {
+                                entries.push(DirectStreamEntry::CloudAssistantHandoffCard {
+                                    item_id: item.id.as_str().to_string(),
+                                    card: Box::new(card),
                                     ts_ms,
                                 });
                             } else {
@@ -5576,6 +5649,7 @@ fn resolve_room_pending_responders(
             bot_id: st.bot.id.clone(),
             slug: st.bot.slug.clone(),
             name: st.bot.name.clone(),
+            is_cloud_assistant: st.bot.backing_kind == vibex_core::BotBackingKind::CloudAssistant,
         })
         .collect();
 
@@ -6447,6 +6521,8 @@ fn room_composer_top_memo(
                 bot_id: st.bot.id.clone(),
                 slug: st.bot.slug.clone(),
                 name: st.bot.name.clone(),
+                is_cloud_assistant: st.bot.backing_kind
+                    == vibex_core::BotBackingKind::CloudAssistant,
             });
         }
     }
@@ -6774,6 +6850,7 @@ fn render_direct_persisted_row(
             text: msg_text,
             attachments,
             reaction,
+            origin_badge,
             ..
         } => {
             let msg_key = format!("direct:user:{item_id}");
@@ -6911,6 +6988,13 @@ fn render_direct_persisted_row(
                 .pb(if has_reaction { px(12.0) } else { px(0.0) })
                 .flex_col()
                 .items_end();
+            if let Some(badge) = origin_badge.as_deref() {
+                block = block.child(view().pb(px(3.0)).child(badge_pill(
+                    badge.to_string(),
+                    with_alpha(theme.primary, 0.12),
+                    theme.primary,
+                )));
+            }
             if let Some(strip) =
                 render_user_message_thumbnail_strip(msg_text, attachments, theme, bridge)
             {
@@ -6921,6 +7005,7 @@ fn render_direct_persisted_row(
         DirectStreamEntry::AgentMessage {
             item_id,
             text: msg_text,
+            origin_badge,
             ..
         } => {
             let msg_key = format!("direct:agent:{item_id}");
@@ -6953,7 +7038,15 @@ fn render_direct_persisted_row(
                     }
                 })
                 .bg(theme.bot_bubble_bg)
-                .child(md_view);
+                .gap(px(5.0));
+            if let Some(badge) = origin_badge.as_deref() {
+                bubble = bubble.child(badge_pill(
+                    badge.to_string(),
+                    with_alpha(theme.primary, 0.12),
+                    theme.primary,
+                ));
+            }
+            bubble = bubble.child(md_view);
             if same_as_prev {
                 bubble = bubble.rounded_tl(px(7.0));
             }
@@ -7107,6 +7200,15 @@ fn render_direct_persisted_row(
                 theme,
                 bridge,
                 live_summary_collapsed,
+            ))
+            .into_element(),
+        DirectStreamEntry::CloudAssistantHandoffCard { card, .. } => view()
+            .w_full()
+            .min_w(px(0.0))
+            .max_w(bot_max_w)
+            .pt(px(10.0))
+            .child(crate::cloud_assistant::render_cloud_handoff_timeline_card(
+                card, locale, theme, bridge,
             ))
             .into_element(),
         DirectStreamEntry::BotEvent {
@@ -7538,51 +7640,80 @@ pub fn render_direct_chat_stage(
         let exec_slash = execute_direct_slash.clone();
         Rc::new(move |raw_text: &str, use_quote: bool| {
             let raw_trimmed = raw_text.trim();
-            let (scope_key, active_session_id, staged_attachments, active_topic_archived) =
-                snapshot.with_untracked(|snap| {
-                    let sk = snap.direct_scope_key_for(&bot_id);
-                    let sid = snap.active_session_id_for(&bot_id);
-                    let atts = snap.staged_attachments_for(&sk).to_vec();
-                    let archived = sid.as_ref().is_some_and(|active_sid| {
-                        snap.topics_for_bot(&bot_id)
-                            .iter()
-                            .find(|t| &t.session_id == active_sid)
-                            .is_some_and(|t| t.archived_at_ms.is_some())
-                    });
-                    (sk, sid, atts, archived)
+            let (
+                scope_key,
+                active_session_id,
+                staged_attachments,
+                active_topic_archived,
+                is_cloud_bot,
+                cloud_can_cancel,
+            ) = snapshot.with_untracked(|snap| {
+                let sk = snap.direct_scope_key_for(&bot_id);
+                let sid = snap.active_session_id_for(&bot_id);
+                let atts = snap.staged_attachments_for(&sk).to_vec();
+                let archived = sid.as_ref().is_some_and(|active_sid| {
+                    snap.topics_for_bot(&bot_id)
+                        .iter()
+                        .find(|t| &t.session_id == active_sid)
+                        .is_some_and(|t| t.archived_at_ms.is_some())
                 });
+                let is_cloud = snap
+                    .statuses
+                    .iter()
+                    .find(|s| s.bot.id == bot_id)
+                    .is_some_and(|s| {
+                        s.bot.backing_kind == vibex_core::BotBackingKind::CloudAssistant
+                    });
+                let can_cancel = crate::cloud_assistant::account_for_bot(snap, &bot_id)
+                    .is_some_and(|acc| acc.capabilities.cancel_turn);
+                (sk, sid, atts, archived, is_cloud, can_cancel)
+            });
             if raw_trimmed.is_empty() && staged_attachments.is_empty() {
                 return;
             }
             if staged_attachments.is_empty() {
-                if raw_trimmed.eq_ignore_ascii_case("/reset") {
-                    if !active_topic_archived {
-                        exec_slash(BotSlashCommandKind::Reset);
+                if is_cloud_bot {
+                    match raw_trimmed {
+                        "/pause" | "/resume" => {
+                            exec_slash(BotSlashCommandKind::TogglePause);
+                            return;
+                        }
+                        "/stop" if cloud_can_cancel => {
+                            exec_slash(BotSlashCommandKind::Stop);
+                            return;
+                        }
+                        _ => {}
                     }
-                    return;
-                }
-                match raw_trimmed {
-                    "/new" => {
-                        exec_slash(BotSlashCommandKind::NewChat);
+                } else {
+                    if raw_trimmed.eq_ignore_ascii_case("/reset") {
+                        if !active_topic_archived {
+                            exec_slash(BotSlashCommandKind::Reset);
+                        }
                         return;
                     }
-                    "/soul" => {
-                        exec_slash(BotSlashCommandKind::Soul);
-                        return;
+                    match raw_trimmed {
+                        "/new" => {
+                            exec_slash(BotSlashCommandKind::NewChat);
+                            return;
+                        }
+                        "/soul" => {
+                            exec_slash(BotSlashCommandKind::Soul);
+                            return;
+                        }
+                        "/memory" => {
+                            exec_slash(BotSlashCommandKind::Memory);
+                            return;
+                        }
+                        "/pause" | "/resume" => {
+                            exec_slash(BotSlashCommandKind::TogglePause);
+                            return;
+                        }
+                        "/stop" => {
+                            exec_slash(BotSlashCommandKind::Stop);
+                            return;
+                        }
+                        _ => {}
                     }
-                    "/memory" => {
-                        exec_slash(BotSlashCommandKind::Memory);
-                        return;
-                    }
-                    "/pause" | "/resume" => {
-                        exec_slash(BotSlashCommandKind::TogglePause);
-                        return;
-                    }
-                    "/stop" => {
-                        exec_slash(BotSlashCommandKind::Stop);
-                        return;
-                    }
-                    _ => {}
                 }
             }
             if active_topic_archived {
@@ -7604,7 +7735,7 @@ pub fn render_direct_chat_stage(
             } else {
                 None
             };
-            let is_btw = is_btw_command(trimmed) && active_quote.is_none();
+            let is_btw = !is_cloud_bot && is_btw_command(trimmed) && active_quote.is_none();
             let full_text =
                 compose_with_quote_and_attachments(&clean_text, active_quote, &mut attachments);
             let (
@@ -7737,14 +7868,17 @@ pub fn render_direct_chat_stage(
                     .filter(|t| !is_default_bot_home_title(t, &status.bot.name))
                     .unwrap_or("")
                     .to_string();
+                let is_cloud_assistant =
+                    status.bot.backing_kind == vibex_core::BotBackingKind::CloudAssistant;
                 let is_sending_active = active_session_id
                     .as_ref()
                     .is_some_and(|sid| snap.is_sending_session(sid))
                     || (active_session_id.is_none() && snap.is_sending_bot(&bot_id));
-                let has_soul_drift = snap
-                    .direct_memory
-                    .as_ref()
-                    .is_some_and(|m| m.soul_drift.is_some());
+                let has_soul_drift = !is_cloud_assistant
+                    && snap
+                        .direct_memory
+                        .as_ref()
+                        .is_some_and(|m| m.soul_drift.is_some());
                 let (_, has_active_streaming) = collect_direct_chat_entries_with_state(
                     &snap.direct_timeline,
                     is_direct_timeline_settled(snap, &bot_id),
@@ -7798,6 +7932,7 @@ pub fn render_direct_chat_stage(
                     .and_then(|live| (live.bot_id != status.bot.id).then(|| live.bot_name.clone()));
                 Some(DirectHeaderMemo {
                     bot_id: status.bot.id.clone(),
+                    is_cloud_assistant,
                     name: status.bot.name.clone(),
                     avatar: status.bot.avatar.clone(),
                     expression: status.expression,
@@ -8336,7 +8471,10 @@ pub fn render_direct_chat_stage(
                 let pal = bot_palette(hdr.avatar.tile_color, theme.dark);
                 let is_renaming = renaming_topic.get();
 
-                if is_renaming && let Some(active_sid) = hdr.active_session_id.clone() {
+                if !hdr.is_cloud_assistant
+                    && is_renaming
+                    && let Some(active_sid) = hdr.active_session_id.clone()
+                {
                     let b_submit = bridge_topic.clone();
                     let bid_submit = hdr.bot_id.clone();
                     let sid_submit = active_sid.clone();
@@ -8465,7 +8603,7 @@ pub fn render_direct_chat_stage(
                     ));
                 }
 
-                if hdr.active_session_id.is_some() {
+                if !hdr.is_cloud_assistant && hdr.active_session_id.is_some() {
                     let initial_draft = hdr.active_topic_raw_title.clone();
                     pill = pill.child(icon_btn(
                         icons::edit_pencil(),
@@ -8595,128 +8733,132 @@ pub fn render_direct_chat_stage(
                     );
                 }
 
-                let bridge_live = bridge_top_right.clone();
-                let bid_live = bid_top_right.clone();
-                let live_here = hdr.live_active_here;
-                let live_other = hdr.live_active_other_bot.is_some();
-                let live_pill_bg = if live_here {
-                    with_alpha(theme.success, 0.14)
-                } else {
-                    with_alpha(theme.surface_elevated, 0.94)
-                };
-                let live_pill_border = if live_here {
-                    with_alpha(theme.success, 0.34)
-                } else {
-                    theme.border_subtle
-                };
-                let live_pill_fg = if live_here {
-                    theme.success
-                } else {
-                    theme.fg_secondary
-                };
-                let live_label = if live_here {
-                    hdr.locale.tr("SayGo Live", "SayGo 中", "SayGo 中")
-                } else if live_other {
-                    hdr.locale.tr("Switch SayGo", "切换 SayGo", "切換 SayGo")
-                } else {
-                    hdr.locale.tr("Start SayGo", "开启 SayGo", "開啟 SayGo")
-                };
-                let mut live_btn = button()
-                    .pointer_events(PointerEvents::Auto)
-                    .on_press(move || {
-                        history_menu_open.set(false);
-                        quick_menu_open.set(false);
-                        runtime_menu_open.set(false);
-                        bridge_live.send(BotSpaceCommand::OpenLiveCoPilot {
-                            bot_id: bid_live.clone(),
-                        });
-                    })
-                    .h(px(28.0))
-                    .px(px(if compact_top { 8.0 } else { 10.0 }))
-                    .rounded_full()
-                    .bg(live_pill_bg)
-                    .border_1()
-                    .border_color(live_pill_border)
-                    .shadow_sm()
-                    .flex_row()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(5.0))
-                    .cursor_pointer()
-                    .transition_all()
-                    .duration(130.0)
-                    .hover(move |s| {
-                        s.bg(if live_here {
-                            with_alpha(theme.success, 0.20)
-                        } else {
-                            theme.surface_hover
+                if !hdr.is_cloud_assistant {
+                    let bridge_live = bridge_top_right.clone();
+                    let bid_live = bid_top_right.clone();
+                    let live_here = hdr.live_active_here;
+                    let live_other = hdr.live_active_other_bot.is_some();
+                    let live_pill_bg = if live_here {
+                        with_alpha(theme.success, 0.14)
+                    } else {
+                        with_alpha(theme.surface_elevated, 0.94)
+                    };
+                    let live_pill_border = if live_here {
+                        with_alpha(theme.success, 0.34)
+                    } else {
+                        theme.border_subtle
+                    };
+                    let live_pill_fg = if live_here {
+                        theme.success
+                    } else {
+                        theme.fg_secondary
+                    };
+                    let live_label = if live_here {
+                        hdr.locale.tr("SayGo Live", "SayGo 中", "SayGo 中")
+                    } else if live_other {
+                        hdr.locale.tr("Switch SayGo", "切换 SayGo", "切換 SayGo")
+                    } else {
+                        hdr.locale.tr("Start SayGo", "开启 SayGo", "開啟 SayGo")
+                    };
+                    let mut live_btn = button()
+                        .pointer_events(PointerEvents::Auto)
+                        .on_press(move || {
+                            history_menu_open.set(false);
+                            quick_menu_open.set(false);
+                            runtime_menu_open.set(false);
+                            bridge_live.send(BotSpaceCommand::OpenLiveCoPilot {
+                                bot_id: bid_live.clone(),
+                            });
                         })
-                    })
-                    .active(|s| s.scale(0.97));
-                if live_here {
-                    let mut live_dot = view().size(px(6.0)).rounded_full().bg(theme.success);
-                    if !crate::effective_reduce_motion() {
-                        live_dot = live_dot.animate_pulse();
+                        .h(px(28.0))
+                        .px(px(if compact_top { 8.0 } else { 10.0 }))
+                        .rounded_full()
+                        .bg(live_pill_bg)
+                        .border_1()
+                        .border_color(live_pill_border)
+                        .shadow_sm()
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(5.0))
+                        .cursor_pointer()
+                        .transition_all()
+                        .duration(130.0)
+                        .hover(move |s| {
+                            s.bg(if live_here {
+                                with_alpha(theme.success, 0.20)
+                            } else {
+                                theme.surface_hover
+                            })
+                        })
+                        .active(|s| s.scale(0.97));
+                    if live_here {
+                        let mut live_dot = view().size(px(6.0)).rounded_full().bg(theme.success);
+                        if !crate::effective_reduce_motion() {
+                            live_dot = live_dot.animate_pulse();
+                        }
+                        live_btn = live_btn.child(live_dot);
                     }
-                    live_btn = live_btn.child(live_dot);
-                }
-                live_btn =
-                    live_btn.child(svg(icons::mic()).size(px(12.0)).text_color(live_pill_fg));
-                if !compact_top {
-                    live_btn = live_btn.child(
-                        text(live_label)
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(live_pill_fg),
-                    );
-                }
-                row = row.child(live_btn);
+                    live_btn =
+                        live_btn.child(svg(icons::mic()).size(px(12.0)).text_color(live_pill_fg));
+                    if !compact_top {
+                        live_btn = live_btn.child(
+                            text(live_label)
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(live_pill_fg),
+                        );
+                    }
+                    row = row.child(live_btn);
 
-                let bridge_new_topic = bridge_top_right.clone();
-                let bid_new_topic = bid_top_right.clone();
-                let mut new_topic_btn = button()
-                    .pointer_events(PointerEvents::Auto)
-                    .on_press(move || {
-                        history_menu_open.set(false);
-                        quick_menu_open.set(false);
-                        runtime_menu_open.set(false);
-                        bridge_new_topic.send(BotSpaceCommand::CreateDirectTopic {
-                            bot_id: bid_new_topic.clone(),
-                            title: None,
-                        });
-                    })
-                    .h(px(28.0))
-                    .px(px(if compact_top { 8.0 } else { 10.0 }))
-                    .rounded_full()
-                    .bg(with_alpha(theme.surface_elevated, 0.94))
-                    .border_1()
-                    .border_color(theme.border_subtle)
-                    .shadow_sm()
-                    .flex_row()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(4.5))
-                    .cursor_pointer()
-                    .transition_all()
-                    .duration(130.0)
-                    .hover(move |s| s.bg(theme.surface_hover))
-                    .active(|s| s.scale(0.97))
-                    .child(
-                        svg(icons::plus())
-                            .size(px(12.0))
-                            .text_color(theme.fg_secondary),
-                    );
-                if !compact_top {
-                    new_topic_btn = new_topic_btn.child(
-                        text(hdr.locale.tr("New topic", "新话题", "新話題"))
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.fg_secondary),
-                    );
+                    let bridge_new_topic = bridge_top_right.clone();
+                    let bid_new_topic = bid_top_right.clone();
+                    let mut new_topic_btn = button()
+                        .pointer_events(PointerEvents::Auto)
+                        .on_press(move || {
+                            history_menu_open.set(false);
+                            quick_menu_open.set(false);
+                            runtime_menu_open.set(false);
+                            bridge_new_topic.send(BotSpaceCommand::CreateDirectTopic {
+                                bot_id: bid_new_topic.clone(),
+                                title: None,
+                            });
+                        })
+                        .h(px(28.0))
+                        .px(px(if compact_top { 8.0 } else { 10.0 }))
+                        .rounded_full()
+                        .bg(with_alpha(theme.surface_elevated, 0.94))
+                        .border_1()
+                        .border_color(theme.border_subtle)
+                        .shadow_sm()
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(4.5))
+                        .cursor_pointer()
+                        .transition_all()
+                        .duration(130.0)
+                        .hover(move |s| s.bg(theme.surface_hover))
+                        .active(|s| s.scale(0.97))
+                        .child(
+                            svg(icons::plus())
+                                .size(px(12.0))
+                                .text_color(theme.fg_secondary),
+                        );
+                    if !compact_top {
+                        new_topic_btn = new_topic_btn.child(
+                            text(hdr.locale.tr("New topic", "新话题", "新話題"))
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.fg_secondary),
+                        );
+                    }
+                    row = row.child(new_topic_btn);
                 }
-                row = row.child(new_topic_btn);
 
-                if !hdr.left_sidebar_visible {
+                if !hdr.left_sidebar_visible
+                    && (!hdr.is_cloud_assistant || hdr.home_session_count > 1)
+                {
                     let is_history_open = history_menu_open.get();
                     let history_bg = if is_history_open {
                         pal.soft_tint
@@ -8871,11 +9013,12 @@ pub fn render_direct_chat_stage(
             let pal = bot_palette(bot.avatar.tile_color, theme.dark);
             let now_ms = unix_timestamp_ms();
             let active_session_id = snap.active_session_id_for(&bot.id);
-            let home_sessions = snap.topics_for_bot(&bot.id);
+            let home_sessions = snap.sorted_topics_for_bot(&bot.id, &bot.name);
 
+            let is_cloud_bot = bot.backing_kind == vibex_core::BotBackingKind::CloudAssistant;
             let b_new = bridge.clone();
             let bid_new = bot.id.clone();
-            let header = view()
+            let mut header = view()
                 .w_full()
                 .px(px(12.0))
                 .py(px(10.0))
@@ -8910,8 +9053,9 @@ pub fn render_direct_chat_stage(
                             theme.surface_subtle,
                             theme.fg_muted,
                         )),
-                )
-                .child(pill_button(
+                );
+            if !is_cloud_bot {
+                header = header.child(pill_button(
                     locale.tr("New topic", "新建话题", "新建話題"),
                     Some(icons::message_plus()),
                     pal.soft_tint,
@@ -8926,6 +9070,7 @@ pub fn render_direct_chat_stage(
                         });
                     },
                 ));
+            }
 
             let mut list = view().w_full().p(px(6.0)).gap(px(3.0));
             if home_sessions.is_empty() {
@@ -8937,7 +9082,7 @@ pub fn render_direct_chat_stage(
                     ),
                 );
             } else {
-                for summary in home_sessions {
+                for summary in &home_sessions {
                     let is_current = active_session_id
                         .as_ref()
                         .is_some_and(|active| active == &summary.session_id);
@@ -12691,6 +12836,8 @@ pub fn render_direct_chat_stage(
                 .child(render_composer_queue_tray(
                     &tray.scope_key,
                     &tray.items,
+                    &tray.known_entities,
+                    &tray.bot_visuals,
                     tray.paused,
                     tray.steering_queue_id,
                     tray.content_max_w,
@@ -12894,18 +13041,34 @@ pub fn render_direct_chat_stage(
             }
             let mode = detect_composer_popover(&text)?;
             let generating = is_generating_memo.get();
-            let has_items = snapshot.with(|snap| match &mode {
-                ComposerPopoverMode::Mention { query, .. } => {
-                    !filter_mention_candidates(snap, None, query).is_empty()
-                }
-                ComposerPopoverMode::Slash { query } => {
-                    let paused = snap
-                        .statuses
-                        .iter()
-                        .find(|s| s.bot.id == bot_id)
-                        .is_some_and(|s| s.bot.paused);
-                    let slash_busy = is_direct_slash_busy(snap, &bot_id, generating);
-                    !filter_slash_commands(true, paused, slash_busy, query, snap.locale).is_empty()
+            let has_items = snapshot.with(|snap| {
+                let bot_status = snap.statuses.iter().find(|s| s.bot.id == bot_id);
+                let is_cloud = bot_status.is_some_and(|s| {
+                    s.bot.backing_kind == vibex_core::BotBackingKind::CloudAssistant
+                });
+                match &mode {
+                    ComposerPopoverMode::Mention { query, .. } => {
+                        !is_cloud && !filter_mention_candidates(snap, None, query).is_empty()
+                    }
+                    ComposerPopoverMode::Slash { query } => {
+                        let paused = bot_status.is_some_and(|s| s.bot.paused);
+                        let slash_busy = is_direct_slash_busy(snap, &bot_id, generating);
+                        if is_cloud {
+                            let can_cancel = crate::cloud_assistant::account_for_bot(snap, &bot_id)
+                                .is_some_and(|acc| acc.capabilities.cancel_turn);
+                            !filter_cloud_slash_commands(
+                                paused,
+                                slash_busy,
+                                can_cancel,
+                                query,
+                                snap.locale,
+                            )
+                            .is_empty()
+                        } else {
+                            !filter_slash_commands(true, paused, slash_busy, query, snap.locale)
+                                .is_empty()
+                        }
+                    }
                 }
             });
             has_items.then_some(mode)
@@ -13143,14 +13306,25 @@ pub fn render_direct_chat_stage(
                 ComposerPopoverMode::Slash { query } => {
                     let generating = is_generating_memo.get_untracked();
                     let picked = snapshot.with_untracked(|snap| {
-                        let paused = snap
-                            .statuses
-                            .iter()
-                            .find(|s| s.bot.id == bot_id)
-                            .is_some_and(|s| s.bot.paused);
+                        let bot_status = snap.statuses.iter().find(|s| s.bot.id == bot_id);
+                        let is_cloud = bot_status.is_some_and(|s| {
+                            s.bot.backing_kind == vibex_core::BotBackingKind::CloudAssistant
+                        });
+                        let paused = bot_status.is_some_and(|s| s.bot.paused);
                         let slash_busy = is_direct_slash_busy(snap, &bot_id, generating);
-                        let list =
-                            filter_slash_commands(true, paused, slash_busy, &query, snap.locale);
+                        let list = if is_cloud {
+                            let can_cancel = crate::cloud_assistant::account_for_bot(snap, &bot_id)
+                                .is_some_and(|acc| acc.capabilities.cancel_turn);
+                            filter_cloud_slash_commands(
+                                paused,
+                                slash_busy,
+                                can_cancel,
+                                &query,
+                                snap.locale,
+                            )
+                        } else {
+                            filter_slash_commands(true, paused, slash_busy, &query, snap.locale)
+                        };
                         list.get(idx)
                             .or_else(|| list.first())
                             .map(|i| i.kind.clone())
@@ -13236,8 +13410,55 @@ pub fn render_direct_chat_stage(
         })
     };
 
+    let cloud_composer_memo = {
+        let bid = bot_id.clone();
+        computed(move || {
+            snapshot.with(|snap| {
+                let is_cloud = snap
+                    .statuses
+                    .iter()
+                    .find(|s| s.bot.id == bid)
+                    .is_some_and(|s| {
+                        s.bot.backing_kind == vibex_core::BotBackingKind::CloudAssistant
+                    });
+                if !is_cloud {
+                    return None;
+                }
+                let account = crate::cloud_assistant::account_for_bot(snap, &bid);
+                let service_name = account
+                    .map(|a| a.connector_display_name.clone())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "Cloud".to_string());
+                Some(CloudComposerMeta {
+                    service_name,
+                    image_input: account.is_some_and(|a| a.capabilities.image_input),
+                    cancel_turn: account.is_some_and(|a| a.capabilities.cancel_turn),
+                })
+            })
+        })
+    };
+
     let build_runtime_chip = move |style: &DirectComposerStyleMemo, compact_max_w: f32| {
         let theme = style.theme;
+        if let Some(cloud) = cloud_composer_memo.get() {
+            let service_chip = view()
+                .h(px(28.0))
+                .px(px(9.0))
+                .rounded(px(8.0))
+                .bg(with_alpha(theme.primary, 0.10))
+                .flex_row()
+                .items_center()
+                .gap(px(5.0))
+                .child(svg(icons::cloud()).size(px(13.0)).text_color(theme.primary))
+                .child(
+                    text(cloud.service_name)
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.primary),
+                )
+                .into_element();
+            return (service_chip, None);
+        }
         let rt_open = runtime_menu_open.get();
         let rest_bg = with_alpha(theme.surface_elevated, 0.0);
         let hover_bg = with_alpha(theme.fg, if theme.dark { 0.08 } else { 0.05 });
@@ -13310,7 +13531,7 @@ pub fn render_direct_chat_stage(
                 .text_color(theme.fg_muted),
         );
 
-        (rt_chip, runtime_status)
+        (rt_chip.into_element(), runtime_status)
     };
 
     // Permanently mounted inline attachment overlay painted directly over
@@ -13401,7 +13622,7 @@ pub fn render_direct_chat_stage(
     // Permanently mounted at tree position [0, 0] so `input()` stays fixed at [0, 1, 0]
     // across Slim <-> Full auto-grow transitions without dropping focus.
     let top_leading_slot = dynamic(move || {
-        if !is_slim_memo.get() {
+        if !is_slim_memo.get() || cloud_composer_memo.with(Option::is_some) {
             return view().into_element();
         }
         let theme = theme_memo.get();
@@ -13574,12 +13795,15 @@ pub fn render_direct_chat_stage(
                 .into_element()
             };
 
-            let media_actions = view()
+            let cloud_meta = cloud_composer_memo.get();
+            let allow_attachments = cloud_meta.as_ref().is_none_or(|c| c.image_input);
+            let mut media_actions = view()
                 .flex_shrink_0()
                 .flex_row()
                 .items_center()
-                .gap(px(2.0))
-                .child(icon_btn(
+                .gap(px(2.0));
+            if allow_attachments {
+                media_actions = media_actions.child(icon_btn(
                     icons::paperclip(),
                     28.0,
                     14.5,
@@ -13591,8 +13815,9 @@ pub fn render_direct_chat_stage(
                             scope_key: sk_attach.clone(),
                         });
                     },
-                ))
-                .child(mic_control);
+                ));
+            }
+            media_actions = media_actions.child(mic_control);
 
             let mut row = view()
                 .flex_shrink_0()
@@ -13816,6 +14041,58 @@ pub fn render_direct_chat_stage(
                 .into_element()
             };
 
+            let cloud_meta = cloud_composer_memo.get();
+            let is_cloud = cloud_meta.is_some();
+            let allow_attachments = cloud_meta.as_ref().is_none_or(|c| c.image_input);
+            let mut left_cluster = view().flex_row().items_center().gap(px(2.0));
+            if !is_cloud {
+                left_cluster = left_cluster.child(icon_btn(
+                    if menu_open {
+                        icons::x_mark()
+                    } else {
+                        icons::plus()
+                    },
+                    30.0,
+                    15.0,
+                    if menu_open {
+                        theme.fg
+                    } else {
+                        theme.fg_secondary
+                    },
+                    hover_bg,
+                    if menu_open {
+                        Some(theme.surface_active)
+                    } else {
+                        None
+                    },
+                    move || {
+                        let next = !quick_menu_open.get();
+                        if next {
+                            runtime_menu_open.set(false);
+                            tool_drawer_open.set(false);
+                            activity_hover_open.set(false);
+                        }
+                        quick_menu_open.set(next);
+                    },
+                ));
+            }
+            if allow_attachments {
+                left_cluster = left_cluster.child(icon_btn(
+                    icons::paperclip(),
+                    30.0,
+                    15.0,
+                    theme.fg_secondary,
+                    hover_bg,
+                    None,
+                    move || {
+                        b_attach.send(BotSpaceCommand::PickComposerAttachments {
+                            scope_key: sk_attach.clone(),
+                        });
+                    },
+                ));
+            }
+            left_cluster = left_cluster.child(mic_control);
+
             view()
                 .w_full()
                 .min_w(px(0.0))
@@ -13824,55 +14101,7 @@ pub fn render_direct_chat_stage(
                 .items_center()
                 .justify_between()
                 .gap(px(8.0))
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(2.0))
-                        .child(icon_btn(
-                            if menu_open {
-                                icons::x_mark()
-                            } else {
-                                icons::plus()
-                            },
-                            30.0,
-                            15.0,
-                            if menu_open {
-                                theme.fg
-                            } else {
-                                theme.fg_secondary
-                            },
-                            hover_bg,
-                            if menu_open {
-                                Some(theme.surface_active)
-                            } else {
-                                None
-                            },
-                            move || {
-                                let next = !quick_menu_open.get();
-                                if next {
-                                    runtime_menu_open.set(false);
-                                    tool_drawer_open.set(false);
-                                    activity_hover_open.set(false);
-                                }
-                                quick_menu_open.set(next);
-                            },
-                        ))
-                        .child(icon_btn(
-                            icons::paperclip(),
-                            30.0,
-                            15.0,
-                            theme.fg_secondary,
-                            hover_bg,
-                            None,
-                            move || {
-                                b_attach.send(BotSpaceCommand::PickComposerAttachments {
-                                    scope_key: sk_attach.clone(),
-                                });
-                            },
-                        ))
-                        .child(mic_control),
-                )
+                .child(left_cluster)
                 .child(right_cluster)
                 .into_element()
         })
@@ -14118,12 +14347,22 @@ pub fn render_direct_chat_stage(
                                         };
                                     }
                                     let st = composer_style_memo.get();
-                                    let full = st.locale.tr_fmt(
-                                        "Message {name}… (/ commands, @ mention)",
-                                        "给 {name} 发消息…（/ 命令、@ 引用）",
-                                        "傳訊息給 {name}…（/ 指令、@ 引用）",
-                                        &[("name", st.bot_name.clone())],
-                                    );
+                                    let is_cloud = cloud_composer_memo.with(Option::is_some);
+                                    let full = if is_cloud {
+                                        st.locale.tr_fmt(
+                                            "Message {name}…",
+                                            "给 {name} 发消息…",
+                                            "傳訊息給 {name}…",
+                                            &[("name", st.bot_name.clone())],
+                                        )
+                                    } else {
+                                        st.locale.tr_fmt(
+                                            "Message {name}… (/ commands, @ mention)",
+                                            "给 {name} 发消息…（/ 命令、@ 引用）",
+                                            "傳訊息給 {name}…（/ 指令、@ 引用）",
+                                            &[("name", st.bot_name.clone())],
+                                        )
+                                    };
                                     let Some(max_w) = slim_wrap_width else {
                                         return full;
                                     };
@@ -14491,26 +14730,52 @@ pub fn render_direct_chat_stage(
                                     return;
                                 };
                                 let generating = is_generating_memo.get_untracked();
-                                let len = snapshot.with_untracked(|snap| match &mode {
-                                    ComposerPopoverMode::Mention { query, .. } => {
-                                        filter_mention_candidates(snap, None, query).len()
-                                    }
-                                    ComposerPopoverMode::Slash { query } => {
-                                        let paused = snap
-                                            .statuses
-                                            .iter()
-                                            .find(|s| s.bot.id == bid_up)
-                                            .is_some_and(|s| s.bot.paused);
-                                        let slash_busy =
-                                            is_direct_slash_busy(snap, &bid_up, generating);
-                                        filter_slash_commands(
-                                            true,
-                                            paused,
-                                            slash_busy,
-                                            query,
-                                            snap.locale,
-                                        )
-                                        .len()
+                                let len = snapshot.with_untracked(|snap| {
+                                    let bot_status =
+                                        snap.statuses.iter().find(|s| s.bot.id == bid_up);
+                                    let is_cloud = bot_status.is_some_and(|s| {
+                                        s.bot.backing_kind
+                                            == vibex_core::BotBackingKind::CloudAssistant
+                                    });
+                                    match &mode {
+                                        ComposerPopoverMode::Mention { query, .. } => {
+                                            if is_cloud {
+                                                0
+                                            } else {
+                                                filter_mention_candidates(snap, None, query).len()
+                                            }
+                                        }
+                                        ComposerPopoverMode::Slash { query } => {
+                                            let paused = bot_status.is_some_and(|s| s.bot.paused);
+                                            let slash_busy =
+                                                is_direct_slash_busy(snap, &bid_up, generating);
+                                            if is_cloud {
+                                                let can_cancel =
+                                                    crate::cloud_assistant::account_for_bot(
+                                                        snap, &bid_up,
+                                                    )
+                                                    .is_some_and(|acc| {
+                                                        acc.capabilities.cancel_turn
+                                                    });
+                                                filter_cloud_slash_commands(
+                                                    paused,
+                                                    slash_busy,
+                                                    can_cancel,
+                                                    query,
+                                                    snap.locale,
+                                                )
+                                                .len()
+                                            } else {
+                                                filter_slash_commands(
+                                                    true,
+                                                    paused,
+                                                    slash_busy,
+                                                    query,
+                                                    snap.locale,
+                                                )
+                                                .len()
+                                            }
+                                        }
                                     }
                                 });
                                 if len > 0 {
@@ -14536,26 +14801,52 @@ pub fn render_direct_chat_stage(
                                     return;
                                 };
                                 let generating = is_generating_memo.get_untracked();
-                                let len = snapshot.with_untracked(|snap| match &mode {
-                                    ComposerPopoverMode::Mention { query, .. } => {
-                                        filter_mention_candidates(snap, None, query).len()
-                                    }
-                                    ComposerPopoverMode::Slash { query } => {
-                                        let paused = snap
-                                            .statuses
-                                            .iter()
-                                            .find(|s| s.bot.id == bid_dn)
-                                            .is_some_and(|s| s.bot.paused);
-                                        let slash_busy =
-                                            is_direct_slash_busy(snap, &bid_dn, generating);
-                                        filter_slash_commands(
-                                            true,
-                                            paused,
-                                            slash_busy,
-                                            query,
-                                            snap.locale,
-                                        )
-                                        .len()
+                                let len = snapshot.with_untracked(|snap| {
+                                    let bot_status =
+                                        snap.statuses.iter().find(|s| s.bot.id == bid_dn);
+                                    let is_cloud = bot_status.is_some_and(|s| {
+                                        s.bot.backing_kind
+                                            == vibex_core::BotBackingKind::CloudAssistant
+                                    });
+                                    match &mode {
+                                        ComposerPopoverMode::Mention { query, .. } => {
+                                            if is_cloud {
+                                                0
+                                            } else {
+                                                filter_mention_candidates(snap, None, query).len()
+                                            }
+                                        }
+                                        ComposerPopoverMode::Slash { query } => {
+                                            let paused = bot_status.is_some_and(|s| s.bot.paused);
+                                            let slash_busy =
+                                                is_direct_slash_busy(snap, &bid_dn, generating);
+                                            if is_cloud {
+                                                let can_cancel =
+                                                    crate::cloud_assistant::account_for_bot(
+                                                        snap, &bid_dn,
+                                                    )
+                                                    .is_some_and(|acc| {
+                                                        acc.capabilities.cancel_turn
+                                                    });
+                                                filter_cloud_slash_commands(
+                                                    paused,
+                                                    slash_busy,
+                                                    can_cancel,
+                                                    query,
+                                                    snap.locale,
+                                                )
+                                                .len()
+                                            } else {
+                                                filter_slash_commands(
+                                                    true,
+                                                    paused,
+                                                    slash_busy,
+                                                    query,
+                                                    snap.locale,
+                                                )
+                                                .len()
+                                            }
+                                        }
                                     }
                                 });
                                 if len > 0 {
@@ -14609,7 +14900,8 @@ pub fn render_direct_chat_stage(
                     let locale = snap.locale;
                     let content_max_w = content_max_w_length(&snap.appearance);
                     let bot = &status.bot;
-                    let menu_open = quick_menu_open.get();
+                    let is_cloud = bot.backing_kind == vibex_core::BotBackingKind::CloudAssistant;
+                    let menu_open = !is_cloud && quick_menu_open.get();
 
                     if menu_open {
                         let routine_seed = locale
@@ -14859,39 +15151,50 @@ pub fn render_direct_chat_stage(
                                 trigger_start,
                                 query,
                             } => {
-                                let cands = filter_mention_candidates(&snap, None, &query);
-                                if !cands.is_empty() {
-                                    return view()
-                                        .w_full()
-                                        .pointer_events(PointerEvents::Auto)
-                                        .items_center()
-                                        .child(render_mention_popover_card(
-                                            &cands,
-                                            popover_selected_idx,
-                                            content_max_w,
-                                            locale,
-                                            theme,
-                                            move |cand: BotMentionCandidate| {
-                                                let cur = composer_text.get_untracked();
-                                                let next = apply_mention_insertion(
-                                                    &cur,
-                                                    trigger_start,
-                                                    &cand,
-                                                );
-                                                composer_text.set(next);
-                                                popover_selected_idx.set(0);
-                                                popover_dismissed_text.set(None);
-                                            },
-                                        ))
-                                        .into_element();
+                                if !is_cloud {
+                                    let cands = filter_mention_candidates(&snap, None, &query);
+                                    if !cands.is_empty() {
+                                        return view()
+                                            .w_full()
+                                            .pointer_events(PointerEvents::Auto)
+                                            .items_center()
+                                            .child(render_mention_popover_card(
+                                                &cands,
+                                                popover_selected_idx,
+                                                content_max_w,
+                                                locale,
+                                                theme,
+                                                move |cand: BotMentionCandidate| {
+                                                    let cur = composer_text.get_untracked();
+                                                    let next = apply_mention_insertion(
+                                                        &cur,
+                                                        trigger_start,
+                                                        &cand,
+                                                    );
+                                                    composer_text.set(next);
+                                                    popover_selected_idx.set(0);
+                                                    popover_dismissed_text.set(None);
+                                                },
+                                            ))
+                                            .into_element();
+                                    }
                                 }
                             }
                             ComposerPopoverMode::Slash { query } => {
                                 let generating = is_generating_memo.get();
                                 let slash_busy = is_direct_slash_busy(&snap, &bot.id, generating);
-                                let items = filter_slash_commands(
-                                    true, bot.paused, slash_busy, &query, locale,
-                                );
+                                let items = if is_cloud {
+                                    let can_cancel =
+                                        crate::cloud_assistant::account_for_bot(&snap, &bot.id)
+                                            .is_some_and(|acc| acc.capabilities.cancel_turn);
+                                    filter_cloud_slash_commands(
+                                        bot.paused, slash_busy, can_cancel, &query, locale,
+                                    )
+                                } else {
+                                    filter_slash_commands(
+                                        true, bot.paused, slash_busy, &query, locale,
+                                    )
+                                };
                                 if !items.is_empty() {
                                     let exec_fn = exec_slash.clone();
                                     return view()
@@ -15061,6 +15364,33 @@ pub fn render_direct_chat_stage(
                             ))
                         })
                         .child(direct_banners_view)
+                        .child({
+                            let bid_cloud = bot_id.clone();
+                            let b_cloud = bridge.clone();
+                            dynamic(move || {
+                                let snap = snapshot.get();
+                                let Some(acc) =
+                                    crate::cloud_assistant::account_for_bot(&snap, &bid_cloud)
+                                else {
+                                    return view().into_element();
+                                };
+                                let theme = SpaceTheme::from_snapshot(&snap);
+                                let active_sid = snap.active_session_id_for(&bid_cloud);
+                                view()
+                                    .w_full()
+                                    .max_w(px(760.0))
+                                    .pt(px(54.0))
+                                    .px(px(16.0))
+                                    .child(crate::cloud_assistant::render_cloud_chat_status_bar(
+                                        &snap,
+                                        acc,
+                                        active_sid.as_ref(),
+                                        theme,
+                                        b_cloud.clone(),
+                                    ))
+                                    .into_element()
+                            })
+                        })
                         .child(stream_view)
                         .child(direct_offers_view),
                 ),
@@ -16069,6 +16399,8 @@ pub fn render_room_chat_stage(
                 .child(render_composer_queue_tray(
                     &tray.scope_key,
                     &tray.items,
+                    &tray.known_entities,
+                    &tray.bot_visuals,
                     tray.paused,
                     tray.steering_queue_id,
                     tray.content_max_w,
@@ -17896,7 +18228,17 @@ pub fn render_new_group_composer(
 
     let b_close = bridge.clone();
     let b_create = bridge;
-    let can_create = total_selected > 0;
+    let has_non_cloud_selected = selected.iter().any(|id| {
+        status_by_id
+            .get(id)
+            .is_some_and(|st| st.bot.backing_kind != vibex_core::BotBackingKind::CloudAssistant)
+    });
+    let has_cloud_selected = selected.iter().any(|id| {
+        status_by_id
+            .get(id)
+            .is_some_and(|st| st.bot.backing_kind == vibex_core::BotBackingKind::CloudAssistant)
+    });
+    let can_create = total_selected > 0 && (has_non_cloud_selected || !selected_remotes.is_empty());
 
     // Live 3D group troupe preview built from currently selected local & linked Bots
     let mut hero_troupe_members: Vec<GroupTroupeMember> = Vec::with_capacity(3);
@@ -18309,7 +18651,17 @@ pub fn render_new_group_composer(
                 || st.bot.description.to_ascii_lowercase().contains(&query)
         })
         .collect();
-    if has_remote_groups && !matching_local.is_empty() {
+    let matching_local_runtime: Vec<_> = matching_local
+        .iter()
+        .copied()
+        .filter(|st| st.bot.backing_kind != vibex_core::BotBackingKind::CloudAssistant)
+        .collect();
+    let matching_cloud: Vec<_> = matching_local
+        .iter()
+        .copied()
+        .filter(|st| st.bot.backing_kind == vibex_core::BotBackingKind::CloudAssistant)
+        .collect();
+    if (has_remote_groups || !matching_cloud.is_empty()) && !matching_local_runtime.is_empty() {
         picker_rows = picker_rows.child(
             view().w_full().px(px(6.0)).pt(px(2.0)).pb(px(1.0)).child(
                 text(locale.tr("This Instance", "当前实例", "目前實例"))
@@ -18319,7 +18671,7 @@ pub fn render_new_group_composer(
             ),
         );
     }
-    for st in matching_local {
+    for st in matching_local_runtime {
         matched_count += 1;
         let is_sel = selected.contains(&st.bot.id);
         let pal = bot_palette(st.bot.avatar.tile_color, theme.dark);
@@ -18414,6 +18766,137 @@ pub fn render_new_group_composer(
                         )),
                 ),
         );
+    }
+
+    if !matching_cloud.is_empty() {
+        picker_rows = picker_rows.child(
+            view()
+                .w_full()
+                .px(px(6.0))
+                .pt(px(6.0))
+                .pb(px(1.0))
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(svg(icons::cloud()).size(px(11.5)).text_color(theme.primary))
+                .child(
+                    text(locale.tr(
+                        "Cloud Assistants · @mention only",
+                        "云端助手 · 仅 @ 提及时响应",
+                        "雲端助手 · 僅 @ 提及時回應",
+                    ))
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.fg_muted),
+                ),
+        );
+        for st in matching_cloud {
+            matched_count += 1;
+            let is_sel = selected.contains(&st.bot.id);
+            let pal = bot_palette(st.bot.avatar.tile_color, theme.dark);
+            let toggle_id = st.bot.id.clone();
+
+            picker_rows = picker_rows.child(
+                button()
+                    .on_press(move || {
+                        let mut next = selected_ids.get();
+                        if let Some(pos) = next.iter().position(|id| id == &toggle_id) {
+                            next.remove(pos);
+                        } else {
+                            next.push(toggle_id.clone());
+                        }
+                        selected_ids.set(next);
+                    })
+                    .w_full()
+                    .px(px(11.0))
+                    .py(px(8.5))
+                    .rounded(px(12.0))
+                    .bg(if is_sel {
+                        theme.surface_card
+                    } else {
+                        rgba(0x00000000).into()
+                    })
+                    .border_1()
+                    .border_color(if is_sel {
+                        with_alpha(pal.accent, 0.42)
+                    } else {
+                        rgba(0x00000000).into()
+                    })
+                    .flex_row()
+                    .items_center()
+                    .gap(px(11.0))
+                    .cursor_pointer()
+                    .transition_all()
+                    .duration(130.0)
+                    .ease_out()
+                    .hover(move |s| s.bg(theme.surface_hover))
+                    .child(bot_avatar_live_passive(
+                        &format!("new-group-cloud:{}", st.bot.id.as_str()),
+                        &st.bot.avatar,
+                        st.expression,
+                        36.0,
+                        theme.dark,
+                        false,
+                        avatar_clock,
+                    ))
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .gap(px(2.0))
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        text(st.bot.name.clone())
+                                            .text_size(px(13.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.fg)
+                                            .truncate(),
+                                    )
+                                    .child(badge_pill(
+                                        locale.tr("@mention only", "仅 @ 响应", "僅 @ 回應"),
+                                        with_alpha(theme.primary, 0.12),
+                                        theme.primary,
+                                    )),
+                            )
+                            .child(
+                                text(crate::controls::resolved_bot_description(&st.bot, locale))
+                                    .text_size(px(11.5))
+                                    .text_color(theme.fg_muted)
+                                    .truncate(),
+                            ),
+                    )
+                    .child(
+                        view()
+                            .size(px(20.0))
+                            .rounded_full()
+                            .bg(if is_sel {
+                                pal.accent
+                            } else {
+                                rgba(0x00000000).into()
+                            })
+                            .border_1()
+                            .border_color(if is_sel {
+                                pal.accent
+                            } else {
+                                theme.border_strong
+                            })
+                            .items_center()
+                            .justify_center()
+                            .child(when(
+                                move || is_sel,
+                                move || {
+                                    svg(icons::check())
+                                        .size(px(11.5))
+                                        .text_color(contrast_fg(pal.accent))
+                                },
+                            )),
+                    ),
+            );
+        }
     }
 
     let matching_remote_groups: Vec<(
@@ -18750,10 +19233,58 @@ pub fn render_new_group_composer(
                         ),
                 ),
         )
-        .child(picker_rows);
+        .child(picker_rows)
+        .child(when(
+            move || has_cloud_selected,
+            move || {
+                view()
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(7.0))
+                    .rounded(px(9.0))
+                    .bg(with_alpha(theme.primary, if theme.dark { 0.10 } else { 0.06 }))
+                    .border_1()
+                    .border_color(with_alpha(theme.primary, 0.22))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(7.0))
+                    .child(
+                        svg(icons::shield_alert())
+                            .size(px(13.0))
+                            .flex_shrink_0()
+                            .text_color(theme.primary),
+                    )
+                    .child(
+                        text(if has_non_cloud_selected {
+                            locale.tr(
+                                "Only messages that explicitly @mention a Cloud Assistant are sent to the cloud; other group chatter stays local.",
+                                "仅在你明确 @ 提及云端助手时才会发送该条消息，不会把群里其他聊天同步给云端。",
+                                "僅在你明確 @ 提及雲端助手時才會傳送該條訊息，不會把群內其他聊天同步給雲端。",
+                            )
+                        } else {
+                            locale.tr(
+                                "Select at least one local Bot to serve as Room Lead; Cloud Assistants cannot lead a room.",
+                                "请至少选择一位本地 Bot 担任群主；云端助手不能作为群主 Bot。",
+                                "請至少選擇一位本機 Bot 擔任群主；雲端助手不能作為群主 Bot。",
+                            )
+                        })
+                        .flex_1()
+                        .text_size(px(11.0))
+                        .text_color(theme.fg_secondary),
+                    )
+            },
+        ));
 
     // Centered monochrome studio primary pill CTA
     let selected_for_create = selected.clone();
+    let default_lead_for_create = selected
+        .iter()
+        .find(|id| {
+            status_by_id
+                .get(id)
+                .is_some_and(|st| st.bot.backing_kind != vibex_core::BotBackingKind::CloudAssistant)
+        })
+        .cloned();
     let member_refs_for_create = if selected_remotes.is_empty() {
         None
     } else {
@@ -18783,7 +19314,9 @@ pub fn render_new_group_composer(
     let mut create_cta = button()
         .disabled(!can_create)
         .on_press(move || {
-            let lead = selected_for_create.first().cloned();
+            let lead = default_lead_for_create
+                .clone()
+                .or_else(|| selected_for_create.first().cloned());
             b_create.send(BotSpaceCommand::CreateRoom {
                 title: group_title.get_untracked().trim().to_string(),
                 member_bot_ids: selected_for_create.clone(),
@@ -20275,6 +20808,16 @@ fn render_inline_bot_event_pill(
             ),
             true,
         ),
+        BotTimelineEventKind::CloudAssistantHandoffCard => (
+            icons::cloud(),
+            locale.tr_fmt(
+                "Cloud Assistant handoff · {name}",
+                "云端助手委派 · {name}",
+                "雲端助手委派 · {name}",
+                &[("name", bot_name.to_string())],
+            ),
+            true,
+        ),
     };
 
     let target_bot_id = event.bot_id.clone();
@@ -21556,6 +22099,8 @@ mod tests {
             slug: "bot-12321".into(),
             name: "12321".into(),
             description: "Persistent engineering Bot".into(),
+            backing_kind: Default::default(),
+            cloud_assistant_account_id: None,
             template_id: None,
             avatar: BotAvatar::default(),
             reply_style: BotReplyStyle::default(),
@@ -22419,6 +22964,8 @@ mod tests {
                 slug: "bot-fade".into(),
                 name: "FadeBot".into(),
                 description: "Test Bot".into(),
+                backing_kind: Default::default(),
+                cloud_assistant_account_id: None,
                 template_id: None,
                 avatar: BotAvatar::default(),
                 reply_style: BotReplyStyle::default(),
@@ -22572,6 +23119,8 @@ mod tests {
                 slug: "bot-helper".into(),
                 name: "Helper".into(),
                 description: "desc".into(),
+                backing_kind: Default::default(),
+                cloud_assistant_account_id: None,
                 template_id: None,
                 avatar: BotAvatar::default(),
                 reply_style: BotReplyStyle::default(),
@@ -22918,6 +23467,8 @@ mod tests {
                 slug: "bot-scaled".into(),
                 name: "ScaledBot".into(),
                 description: "Test Bot".into(),
+                backing_kind: Default::default(),
+                cloud_assistant_account_id: None,
                 template_id: None,
                 avatar: BotAvatar::default(),
                 reply_style: BotReplyStyle::default(),
@@ -23218,6 +23769,8 @@ mod tests {
                 slug: "bot-composer".into(),
                 name: "ComposerBot".into(),
                 description: "Test Bot".into(),
+                backing_kind: Default::default(),
+                cloud_assistant_account_id: None,
                 template_id: None,
                 avatar: BotAvatar::default(),
                 reply_style: BotReplyStyle::default(),
@@ -23552,6 +24105,8 @@ mod tests {
                 slug: "bot-room-member".into(),
                 name: "RoomBot".into(),
                 description: "Test Room Bot".into(),
+                backing_kind: Default::default(),
+                cloud_assistant_account_id: None,
                 template_id: None,
                 avatar: BotAvatar::default(),
                 reply_style: BotReplyStyle::default(),
@@ -23787,6 +24342,8 @@ mod tests {
                 slug: "bot-overlay".into(),
                 name: "OverlayBot".into(),
                 description: "Test Bot".into(),
+                backing_kind: Default::default(),
+                cloud_assistant_account_id: None,
                 template_id: None,
                 avatar: BotAvatar::default(),
                 reply_style: BotReplyStyle::default(),
@@ -24003,6 +24560,8 @@ mod tests {
                 slug: "bot-empty".into(),
                 name: "UniqueCapsuleBot".into(),
                 description: "Helper".into(),
+                backing_kind: Default::default(),
+                cloud_assistant_account_id: None,
                 template_id: None,
                 avatar: BotAvatar::default(),
                 reply_style: BotReplyStyle::default(),
@@ -24236,6 +24795,8 @@ mod tests {
                 slug: "bot-saygo".into(),
                 name: "SayGoCapsuleBot".into(),
                 description: "Helper".into(),
+                backing_kind: Default::default(),
+                cloud_assistant_account_id: None,
                 template_id: None,
                 avatar: BotAvatar::default(),
                 reply_style: BotReplyStyle::default(),
@@ -24453,6 +25014,8 @@ mod tests {
                 slug: "bot-live-stage".into(),
                 name: "StageBot".into(),
                 description: "Helper".into(),
+                backing_kind: Default::default(),
+                cloud_assistant_account_id: None,
                 template_id: None,
                 avatar: BotAvatar::default(),
                 reply_style: BotReplyStyle::default(),
@@ -24628,6 +25191,8 @@ mod tests {
                 slug: "idle-bot".into(),
                 name: "IdleBot".into(),
                 description: "Helper".into(),
+                backing_kind: Default::default(),
+                cloud_assistant_account_id: None,
                 template_id: None,
                 avatar: BotAvatar::default(),
                 reply_style: BotReplyStyle::default(),
@@ -25124,6 +25689,8 @@ mod tests {
             slug: "bot-queue-memo".into(),
             name: "QueueBot".into(),
             description: "Test Bot".into(),
+            backing_kind: Default::default(),
+            cloud_assistant_account_id: None,
             template_id: None,
             avatar: BotAvatar::default(),
             reply_style: BotReplyStyle::default(),
@@ -25380,6 +25947,8 @@ mod tests {
             slug: "fangfang".into(),
             name: "方方".into(),
             description: "Repo Steward".into(),
+            backing_kind: Default::default(),
+            cloud_assistant_account_id: None,
             template_id: None,
             avatar: BotAvatar::default(),
             reply_style: BotReplyStyle::default(),
@@ -25607,6 +26176,8 @@ mod tests {
                 slug: "bot-topics".into(),
                 name: "TopicsBot".into(),
                 description: "Helper".into(),
+                backing_kind: Default::default(),
+                cloud_assistant_account_id: None,
                 template_id: None,
                 avatar: BotAvatar::default(),
                 reply_style: BotReplyStyle::default(),
@@ -26075,6 +26646,8 @@ mod tests {
             slug: "nova".into(),
             name: "Nova".into(),
             description: String::new(),
+            backing_kind: Default::default(),
+            cloud_assistant_account_id: None,
             template_id: None,
             avatar: BotAvatar::default(),
             reply_style: BotReplyStyle::default(),
@@ -27094,6 +27667,8 @@ mod tests {
                 slug: "steward".into(),
                 name: "Steward".into(),
                 description: String::new(),
+                backing_kind: Default::default(),
+                cloud_assistant_account_id: None,
                 template_id: None,
                 avatar: BotAvatar::default(),
                 reply_style: BotReplyStyle::default(),
@@ -27303,6 +27878,8 @@ mod tests {
                 slug: name.to_lowercase(),
                 name: name.to_string(),
                 description: format!("{name} helper"),
+                backing_kind: Default::default(),
+                cloud_assistant_account_id: None,
                 template_id: None,
                 avatar: BotAvatar::default(),
                 reply_style: BotReplyStyle::default(),
@@ -27465,6 +28042,7 @@ mod tests {
             peer_recipient_label: None,
             peer_reply_draft: None,
             peer_redaction_warning: None,
+            cloud_action: None,
             unread: true,
             created_at_ms: 2_250,
         });
@@ -27544,6 +28122,7 @@ mod tests {
             peer_recipient_label: None,
             peer_reply_draft: None,
             peer_redaction_warning: None,
+            cloud_action: None,
             unread: true,
             created_at_ms: 2_700,
         });
@@ -27592,6 +28171,8 @@ mod tests {
                 slug: name.to_lowercase(),
                 name: name.into(),
                 description: String::new(),
+                backing_kind: Default::default(),
+                cloud_assistant_account_id: None,
                 template_id: None,
                 avatar: BotAvatar::default(),
                 reply_style: BotReplyStyle::default(),
@@ -27759,6 +28340,8 @@ mod tests {
                 slug: name.to_lowercase(),
                 name: name.into(),
                 description: String::new(),
+                backing_kind: Default::default(),
+                cloud_assistant_account_id: None,
                 template_id: None,
                 avatar: BotAvatar::default(),
                 reply_style: BotReplyStyle::default(),
@@ -27941,6 +28524,8 @@ mod tests {
                     slug: name.to_lowercase(),
                     name: name.into(),
                     description: String::new(),
+                    backing_kind: Default::default(),
+                    cloud_assistant_account_id: None,
                     template_id: None,
                     avatar: BotAvatar::default(),
                     reply_style: BotReplyStyle::default(),
@@ -28308,6 +28893,8 @@ mod tests {
                 slug: "pill-bot".into(),
                 name: "PillBot".into(),
                 description: String::new(),
+                backing_kind: Default::default(),
+                cloud_assistant_account_id: None,
                 template_id: None,
                 avatar: BotAvatar::default(),
                 reply_style: BotReplyStyle::default(),
@@ -28868,6 +29455,8 @@ mod tests {
                     slug: slug.into(),
                     name: name.into(),
                     description: String::new(),
+                    backing_kind: Default::default(),
+                    cloud_assistant_account_id: None,
                     template_id: None,
                     avatar: BotAvatar::default(),
                     reply_style: BotReplyStyle::default(),
@@ -29400,6 +29989,8 @@ mod tests {
                 slug: "inline-test".into(),
                 name: "Inline Bot".into(),
                 description: String::new(),
+                backing_kind: Default::default(),
+                cloud_assistant_account_id: None,
                 template_id: None,
                 avatar: BotAvatar::default(),
                 reply_style: BotReplyStyle::default(),
@@ -29690,6 +30281,8 @@ mod tests {
             slug: "bot-predict-dismiss".into(),
             name: "PredictBot".into(),
             description: "Test Bot".into(),
+            backing_kind: Default::default(),
+            cloud_assistant_account_id: None,
             template_id: None,
             avatar: BotAvatar::default(),
             reply_style: BotReplyStyle::default(),
@@ -29949,6 +30542,8 @@ mod tests {
             slug: "alpha".into(),
             name: "Alpha".into(),
             description: "Helper".into(),
+            backing_kind: Default::default(),
+            cloud_assistant_account_id: None,
             template_id: None,
             avatar: BotAvatar::default(),
             reply_style: BotReplyStyle::default(),
@@ -30178,6 +30773,8 @@ mod tests {
                     slug: name.to_lowercase(),
                     name: name.to_string(),
                     description: String::new(),
+                    backing_kind: Default::default(),
+                    cloud_assistant_account_id: None,
                     template_id: None,
                     avatar: BotAvatar {
                         tile_color: color,
@@ -30469,6 +31066,7 @@ mod tests {
             peer_recipient_label: None,
             peer_reply_draft: None,
             peer_redaction_warning: None,
+            cloud_action: None,
             unread: true,
             created_at_ms: 8_500,
         });
@@ -30493,6 +31091,7 @@ mod tests {
             peer_recipient_label: None,
             peer_reply_draft: None,
             peer_redaction_warning: None,
+            cloud_action: None,
             unread: true,
             created_at_ms: 8_600,
         });
@@ -30683,6 +31282,8 @@ mod tests {
                 slug: "stable-bot".into(),
                 name: "StableBot".into(),
                 description: String::new(),
+                backing_kind: Default::default(),
+                cloud_assistant_account_id: None,
                 template_id: None,
                 avatar: BotAvatar::default(),
                 reply_style: BotReplyStyle::default(),
@@ -30933,6 +31534,7 @@ mod tests {
                                                 peer_recipient_label: None,
                                                 peer_reply_draft: None,
                                                 peer_redaction_warning: None,
+                                                cloud_action: None,
                                                 unread: true,
                                                 created_at_ms: 7_000,
                                             },
@@ -30957,6 +31559,7 @@ mod tests {
                                                 peer_recipient_label: None,
                                                 peer_reply_draft: None,
                                                 peer_redaction_warning: None,
+                                                cloud_action: None,
                                                 unread: true,
                                                 created_at_ms: 7_100,
                                             },
@@ -31562,6 +32165,8 @@ mod tests {
                 slug: "fang".into(),
                 name: "Fang".into(),
                 description: String::new(),
+                backing_kind: Default::default(),
+                cloud_assistant_account_id: None,
                 template_id: None,
                 avatar: BotAvatar::default(),
                 reply_style: BotReplyStyle::default(),
@@ -31611,6 +32216,7 @@ mod tests {
                     peer_recipient_label: None,
                     peer_reply_draft: None,
                     peer_redaction_warning: None,
+                    cloud_action: None,
                     unread: false,
                     created_at_ms: 3_000,
                 },
@@ -31635,6 +32241,7 @@ mod tests {
                     peer_recipient_label: None,
                     peer_reply_draft: None,
                     peer_redaction_warning: None,
+                    cloud_action: None,
                     unread: false,
                     created_at_ms: 2_000,
                 },
@@ -31659,6 +32266,7 @@ mod tests {
                     peer_recipient_label: None,
                     peer_reply_draft: None,
                     peer_redaction_warning: None,
+                    cloud_action: None,
                     unread: false,
                     created_at_ms: 1_500,
                 },
@@ -31955,6 +32563,8 @@ mod tests {
                 slug: "fang".into(),
                 name: "Fang".into(),
                 description: String::new(),
+                backing_kind: Default::default(),
+                cloud_assistant_account_id: None,
                 template_id: None,
                 avatar: BotAvatar::default(),
                 reply_style: BotReplyStyle::default(),
@@ -32297,6 +32907,8 @@ mod tests {
                 slug: "fang".into(),
                 name: "Fang".into(),
                 description: String::new(),
+                backing_kind: Default::default(),
+                cloud_assistant_account_id: None,
                 template_id: None,
                 avatar: BotAvatar::default(),
                 reply_style: BotReplyStyle::default(),
@@ -32346,6 +32958,7 @@ mod tests {
                     peer_recipient_label: None,
                     peer_reply_draft: None,
                     peer_redaction_warning: None,
+                    cloud_action: None,
                     unread: false,
                     created_at_ms: 2_000,
                 },
@@ -32370,6 +32983,7 @@ mod tests {
                     peer_recipient_label: None,
                     peer_reply_draft: None,
                     peer_redaction_warning: None,
+                    cloud_action: None,
                     unread: false,
                     created_at_ms: 1_000,
                 },
@@ -32665,6 +33279,8 @@ mod tests {
                 slug: "fang".into(),
                 name: "Fang".into(),
                 description: "Engineer".into(),
+                backing_kind: Default::default(),
+                cloud_assistant_account_id: None,
                 template_id: None,
                 avatar: BotAvatar {
                     tile_color: BotAvatarColor::Sky,
@@ -32716,6 +33332,7 @@ mod tests {
                 peer_recipient_label: None,
                 peer_reply_draft: None,
                 peer_redaction_warning: None,
+                cloud_action: None,
                 unread: false,
                 created_at_ms: 2_000,
             }],
@@ -32895,6 +33512,8 @@ mod tests {
                         slug: name.to_lowercase(),
                         name: name.into(),
                         description: String::new(),
+                        backing_kind: Default::default(),
+                        cloud_assistant_account_id: None,
                         template_id: None,
                         avatar,
                         reply_style: BotReplyStyle::default(),
@@ -33172,6 +33791,8 @@ mod tests {
                 slug: "alpha".into(),
                 name: "Alpha".into(),
                 description: String::new(),
+                backing_kind: Default::default(),
+                cloud_assistant_account_id: None,
                 template_id: None,
                 avatar: alpha_avatar,
                 reply_style: BotReplyStyle::default(),
@@ -33634,6 +34255,7 @@ mod tests {
             super::DirectStreamEntry::AgentMessage {
                 item_id: "m1".into(),
                 text: "Hello".into(),
+                origin_badge: None,
                 ts_ms: 1_000,
             },
         )];
@@ -33648,6 +34270,7 @@ mod tests {
             super::DirectStreamEntry::AgentMessage {
                 item_id: "m2".into(),
                 text: "Streamed answer".into(),
+                origin_badge: None,
                 ts_ms: 1_100,
             },
         ));
@@ -33664,6 +34287,7 @@ mod tests {
             super::DirectStreamEntry::AgentMessage {
                 item_id: "m3".into(),
                 text: "Proactive note".into(),
+                origin_badge: None,
                 ts_ms: 1_200,
             },
         ));
@@ -33676,6 +34300,7 @@ mod tests {
             super::DirectStreamEntry::AgentMessage {
                 item_id: "m0".into(),
                 text: "Older history".into(),
+                origin_badge: None,
                 ts_ms: 500,
             },
         )];
@@ -33692,6 +34317,7 @@ mod tests {
             super::DirectStreamEntry::AgentMessage {
                 item_id: "t2_m1".into(),
                 text: "Topic 2 history".into(),
+                origin_badge: None,
                 ts_ms: 2_000,
             },
         )];
@@ -33764,6 +34390,8 @@ mod tests {
                 slug: name.to_lowercase(),
                 name: name.into(),
                 description: String::new(),
+                backing_kind: Default::default(),
+                cloud_assistant_account_id: None,
                 template_id: None,
                 avatar: BotAvatar {
                     tile_color: color,
@@ -34291,6 +34919,8 @@ mod tests {
                 slug: "alpha".into(),
                 name: "Alpha".into(),
                 description: "Helper".into(),
+                backing_kind: Default::default(),
+                cloud_assistant_account_id: None,
                 template_id: None,
                 avatar: BotAvatar {
                     tile_color: BotAvatarColor::Indigo,
@@ -34522,6 +35152,8 @@ mod tests {
                 slug: name.to_ascii_lowercase(),
                 name: name.to_string(),
                 description: String::new(),
+                backing_kind: Default::default(),
+                cloud_assistant_account_id: None,
                 template_id: None,
                 avatar: BotAvatar::default(),
                 reply_style: BotReplyStyle::default(),
@@ -34706,6 +35338,8 @@ mod tests {
                 slug: "alpha".into(),
                 name: "Alpha".into(),
                 description: String::new(),
+                backing_kind: Default::default(),
+                cloud_assistant_account_id: None,
                 template_id: None,
                 avatar: BotAvatar::default(),
                 reply_style: BotReplyStyle::default(),
@@ -34808,6 +35442,7 @@ mod tests {
             peer_recipient_label: None,
             peer_reply_draft: None,
             peer_redaction_warning: None,
+            cloud_action: None,
             unread: true,
             created_at_ms: 1_200,
         });
@@ -34832,6 +35467,7 @@ mod tests {
             peer_recipient_label: None,
             peer_reply_draft: None,
             peer_redaction_warning: None,
+            cloud_action: None,
             unread: true,
             created_at_ms: 1_250,
         });
@@ -34870,6 +35506,7 @@ mod tests {
             peer_recipient_label: None,
             peer_reply_draft: None,
             peer_redaction_warning: None,
+            cloud_action: None,
             unread: true,
             created_at_ms: 1_300,
         });

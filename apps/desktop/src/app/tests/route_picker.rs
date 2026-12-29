@@ -164,7 +164,7 @@ fn route_groups_are_directly_selectable_rows() {
     // Keyboard stepping still reaches a row that never opens.
     let nav = source
         .split_once("    fn handle_runtime_provider_model_nav(")
-        .and_then(|(_, tail)| tail.split_once("    fn choose_new_session_runtime("))
+        .and_then(|(_, tail)| tail.split_once("\n    fn render_runtime_agent_chip("))
         .map(|(body, _)| body)
         .expect("runtime provider navigation should remain inspectable");
     assert!(nav.contains("RuntimeAuthSourceKind::ModelRoute"));
@@ -1055,6 +1055,84 @@ fn onboarding_full_window_flow_renders_and_transitions_cleanly(cx: &mut gpui::Te
             vibex_desktop_model::OnboardingOutcome::AutoSkippedExistingUser
         );
     });
+}
+
+#[gpui::test]
+fn nsh_onboarding_flow_handles_all_five_steps_capabilities_and_dual_renderer_reentry(
+    cx: &mut gpui::TestAppContext,
+) {
+    use crate::onboarding_nsh::{OnboardingNshCommand, OnboardingNshStep, OnboardingRenderer};
+
+    cx.update(gpui_component::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+
+    let (workbench, cx) = cx.add_window_view(|window, cx| {
+        let mut ui_state = DesktopUiStateV1::default();
+        ui_state.onboarding.mark_completed(1_000);
+        VibexWorkbench::with_initial_state(None, ui_state, None, window, cx)
+    });
+    cx.run_until_parked();
+
+    workbench.update_in(cx, |this, window, cx| {
+        this.startup_loading = false;
+        this.open_onboarding_reentry_with_renderer(OnboardingRenderer::Nsh, window, cx);
+    });
+    assert!(workbench.read_with(cx, |this, _| {
+        this.onboarding.open
+            && this.onboarding.reentry
+            && this.onboarding.renderer == OnboardingRenderer::Nsh
+            && this.onboarding.nsh_host.is_some()
+    }));
+
+    for step in OnboardingNshStep::ALL {
+        workbench.update_in(cx, |this, window, cx| {
+            this.handle_onboarding_nsh_command(OnboardingNshCommand::SetStep(step), window, cx);
+        });
+        assert_eq!(
+            workbench.read_with(cx, |this, _| this.onboarding.nsh_step),
+            step
+        );
+    }
+
+    workbench.update_in(cx, |this, window, cx| {
+        this.handle_onboarding_nsh_command(
+            OnboardingNshCommand::SetComputerUseEnabled(true),
+            window,
+            cx,
+        );
+        this.handle_onboarding_nsh_command(
+            OnboardingNshCommand::SetSpeechEnabled(true),
+            window,
+            cx,
+        );
+        this.handle_onboarding_nsh_command(
+            OnboardingNshCommand::SetWorktreeDefault(true),
+            window,
+            cx,
+        );
+    });
+    assert!(workbench.read_with(cx, |this, _| this.ui_state().computer.enabled));
+    assert!(workbench.read_with(cx, |this, _| this.ui_state().speech.enabled));
+    assert_eq!(
+        workbench.read_with(cx, |this, _| {
+            this.ui_state().workbench.default_new_session_location
+        }),
+        vibex_desktop_model::NewSessionLocation::NewWorktree
+    );
+
+    workbench.update_in(cx, |this, window, cx| {
+        this.open_onboarding_reentry_with_renderer(OnboardingRenderer::Gpui, window, cx);
+    });
+    assert!(workbench.read_with(cx, |this, _| {
+        this.onboarding.open
+            && this.onboarding.renderer == OnboardingRenderer::Gpui
+            && this.onboarding.nsh_host.is_none()
+    }));
+
+    workbench.update_in(cx, |this, window, cx| {
+        this.dismiss_onboarding(window, cx);
+    });
+    assert!(!workbench.read_with(cx, |this, _| this.onboarding.open));
 }
 
 #[gpui::test]
@@ -5509,6 +5587,8 @@ fn snapshot_focal_sidebar_mirror_captures_bot_managed_sessions_and_renders_mirro
                 slug: "custodian".to_string(),
                 name: "Custodian".to_string(),
                 description: String::new(),
+                backing_kind: Default::default(),
+                cloud_assistant_account_id: None,
                 template_id: None,
                 avatar: vibex_core::BotAvatar::default(),
                 reply_style: vibex_core::BotReplyStyle::default(),
@@ -5734,6 +5814,8 @@ fn remote_sidebar_user_and_bot_session_filters_use_mirrored_bot_metadata_across_
                 slug: "local-bot".to_string(),
                 name: "LocalBot".to_string(),
                 description: String::new(),
+                backing_kind: Default::default(),
+                cloud_assistant_account_id: None,
                 template_id: None,
                 avatar: vibex_core::BotAvatar::default(),
                 reply_style: vibex_core::BotReplyStyle::default(),

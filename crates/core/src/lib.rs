@@ -16,6 +16,7 @@ pub mod bot;
 pub mod bot_live;
 pub mod browser;
 pub mod canonical_json;
+pub mod cloud_assistant;
 pub mod compute_exec;
 pub mod computer;
 pub mod delegation;
@@ -189,6 +190,7 @@ pub use browser::{
     ledger_url, normalize_mcp_tool_arguments, normalize_origin, phone_mcp_session_token,
     url_host_redacted, verify_browser_mcp_session_token, verify_phone_mcp_session_token,
 };
+pub use cloud_assistant::*;
 
 pub use bot_live::{
     BOT_LIVE_DEFAULT_IDLE_TIMEOUT_SECS, BOT_LIVE_GATEWAY_AGENT, BOT_LIVE_MAX_DEMO_STEPS,
@@ -327,15 +329,15 @@ pub use ids::{
     AgentProviderProjectionDescriptorId, AgentRuntimeProbeId, AgentRuntimeProfileId,
     AutomationEdgeId, AutomationGraphId, AutomationNodeId, AutomationRunId, AutomationRunStepId,
     BotId, BotItemId, BotLiveSessionId, BotWaitId, BrowserSessionId, BrowserTabId, ChannelId,
-    ComputerSessionId, CorrelationId, DeviceId, EventId, HookId, ImActionId, ImBindingId,
-    ImChannelId, ImMessageId, ImPairingId, ImPrincipalId, McpServerId, MessageSubmissionId,
-    ModelProviderProfileId, ModelRouteId, ModelRouteMemberId, NativeStateHomeId, OperatorAuditId,
-    OperatorPrincipalId, OperatorTokenId, ProjectId, PromptId, ProviderProfileId,
-    RelayConnectionId, RelayFrameId, RelayPeerId, RelayRoomId, RelaySessionId, RequestId,
-    RuntimeBindingId, RuntimeClientId, RuntimeLeaseId, RuntimeProcessId, RuntimeStreamId,
-    RuntimeSwitchId, RuntimeSwitchOperationId, ScheduledTaskId, ScheduledTaskRunId, SessionGroupId,
-    SkillId, TerminalId, TimelineItemId, UiSurfaceId, UsageExecutionId, VibexExecutionId,
-    VibexOperationId, VibexSessionId, WorkspaceId,
+    CloudAssistantAccountId, ComputerSessionId, CorrelationId, DeviceId, EventId, HookId,
+    ImActionId, ImBindingId, ImChannelId, ImMessageId, ImPairingId, ImPrincipalId, McpServerId,
+    MessageSubmissionId, ModelProviderProfileId, ModelRouteId, ModelRouteMemberId,
+    NativeStateHomeId, OperatorAuditId, OperatorPrincipalId, OperatorTokenId, ProjectId, PromptId,
+    ProviderProfileId, RelayConnectionId, RelayFrameId, RelayPeerId, RelayRoomId, RelaySessionId,
+    RequestId, RuntimeBindingId, RuntimeClientId, RuntimeLeaseId, RuntimeProcessId,
+    RuntimeStreamId, RuntimeSwitchId, RuntimeSwitchOperationId, ScheduledTaskId,
+    ScheduledTaskRunId, SessionGroupId, SkillId, TerminalId, TimelineItemId, UiSurfaceId,
+    UsageExecutionId, VibexExecutionId, VibexOperationId, VibexSessionId, WorkspaceId,
 };
 pub use im::*;
 pub use local_history::{
@@ -846,23 +848,26 @@ pub use timeline::{
     CollaborationPayload, CommandPayload, CommandStatus, FULL_DETAIL_TEXT_LIMIT,
     FULL_DETAIL_TOTAL_LIMIT, FileOperationKind, FileOperationPatch, FileOperationPatchFormat,
     FileOperationPayload, GitNoticePayload, INLINE_ATTACHMENT_URI_PREFIX, ImageGenerationPayload,
-    MessageAttachment, PlanPayload, PlanStepPayload, PlanStepStatus, RAW_EVENT_MEDIA_DATA_LIMIT,
-    ReasoningPayload, RetryKind, RetryPhase, SESSION_INITIALIZING_NOTICE, SystemNoticeLevel,
-    SystemNoticePayload, TOOL_IMAGE_PATH_KEYS, TimelineErrorPayload, TimelineItem,
-    TimelineItemKind, TimelineLiveEvent, TimelinePage, TimelinePayload, TimelinePayloadDepth,
-    TimelineRedactionState, TimelineSequenceGap, TimelineSource, TimelineTurnIndex,
-    TimelineTurnIndexEntry, TimelineTurnStart, TodoUpdatePayload, ToolCallPayload, ToolCallStatus,
+    MAX_PASTED_TEXT_ATTACHMENT_BYTES, MessageAttachment, PASTED_TEXT_ATTACHMENT_MIME_TYPE,
+    PlanPayload, PlanStepPayload, PlanStepStatus, RAW_EVENT_MEDIA_DATA_LIMIT, ReasoningPayload,
+    RetryKind, RetryPhase, SESSION_INITIALIZING_NOTICE, SystemNoticeLevel, SystemNoticePayload,
+    TOOL_IMAGE_PATH_KEYS, TimelineErrorPayload, TimelineItem, TimelineItemKind, TimelineLiveEvent,
+    TimelinePage, TimelinePayload, TimelinePayloadDepth, TimelineRedactionState,
+    TimelineSequenceGap, TimelineSource, TimelineTurnIndex, TimelineTurnIndexEntry,
+    TimelineTurnStart, TodoUpdatePayload, ToolCallPayload, ToolCallStatus,
     TurnExecutionAttribution, TurnExecutionAttributionView, UserMessageDelivery,
     UserMessagePayload, WebSearchPayload, claude_subagent_message_correlation_id,
-    host_local_image_attachment_mime, infer_image_mime_from_path, inline_attachment_index,
+    decode_data_pasted_text_uri, expand_pasted_text_attachments, host_local_image_attachment_mime,
+    host_local_pasted_text_attachment_mime, infer_image_mime_from_path, inline_attachment_index,
     is_agent_initiated_turn_notice, is_auto_continue_terminal_error_code, is_data_image_uri,
-    is_data_uri, is_file_read_tool_call, is_runtime_startup_message,
-    latest_timeline_turn_blocks_auto_continue, latest_timeline_turn_ended_normally,
-    latest_timeline_turn_error_code, latest_timeline_turn_was_explicitly_cancelled,
-    local_image_read_reference_mime, resolve_local_image_read_path, strip_image_read_target_prefix,
-    timeline_payload_image_read_reference, tool_call_image_input_path,
-    tool_call_image_read_reference, turn_startup_notice, user_message_display_text,
-    utf16_offset_to_byte,
+    is_data_pasted_text_uri, is_data_uri, is_file_read_tool_call, is_pasted_text_attachment,
+    is_pasted_text_mime, is_runtime_startup_message, latest_timeline_turn_blocks_auto_continue,
+    latest_timeline_turn_ended_normally, latest_timeline_turn_error_code,
+    latest_timeline_turn_was_explicitly_cancelled, local_image_read_reference_mime,
+    read_pasted_text_attachment_content, resolve_local_image_read_path,
+    strip_image_read_target_prefix, timeline_payload_image_read_reference,
+    tool_call_image_input_path, tool_call_image_read_reference, turn_startup_notice,
+    user_message_display_text, utf16_offset_to_byte,
 };
 pub use ui_surface::*;
 pub use usage::{

@@ -16,6 +16,9 @@ import android.os.IBinder;
 import android.os.PowerManager;
 
 import ai.vibex.mobile.NativeHost;
+import ai.vibex.mobile.R;
+import ai.vibex.mobile.live.LiveActivityController;
+import ai.vibex.mobile.live.SingleIslandAttachPolicy;
 
 /**
  * Keeps the process — and the authenticated desktop connection — runnable
@@ -28,7 +31,7 @@ import ai.vibex.mobile.NativeHost;
 public final class ConnectionService extends Service {
     private static final String CHANNEL_ID = "vibex_connection";
     private static final int NOTIFICATION_ID = 0x564258;
-    private static final String POWER_LOCK_TAG = "vibex:phone_control";
+    private static final String POWER_LOCK_TAG = "vibex:connection_keepalive";
     private static final String EXTRA_CONTENT_TEXT =
             "ai.vibex.mobile.extra.CONNECTION_CONTENT_TEXT";
     private static final String EXTRA_CHANNEL_NAME =
@@ -42,6 +45,12 @@ public final class ConnectionService extends Service {
 
     private static final String ACTION_STOP_AI = "ai.vibex.mobile.action.STOP_AI";
     private static volatile ConnectionService activeInstance;
+
+    private final Object fgLock = new Object();
+    private volatile int activeForegroundNotificationId = 0;
+    private String lastContentText = DEFAULT_CONTENT_TEXT;
+    private String lastChannelName = DEFAULT_CHANNEL_NAME;
+    private String lastChannelDescription = DEFAULT_CHANNEL_DESCRIPTION;
 
     private PowerManager.WakeLock cpuWakeLock;
     private WifiManager.WifiLock wifiLock;
@@ -115,11 +124,39 @@ public final class ConnectionService extends Service {
         }
     }
 
+    /**
+     * Attaches this foreground service directly to an active Live Update
+     * notification ID so only a single status card / capsule is shown.
+     */
+    public static void attachLiveActivityNotification(
+            int notificationId, Notification notification) {
+        ConnectionService service = activeInstance;
+        if (service == null || notification == null || notificationId == NOTIFICATION_ID) {
+            return;
+        }
+        service.attachLiveInternal(notificationId, notification);
+    }
+
+    /**
+     * Detaches this foreground service from [notificationId] before the Live
+     * Update transitions to a dismissible terminal state or cancels, restoring
+     * the quiet fallback keep-alive banner if the service stays running.
+     */
+    public static void detachLiveActivityNotification(int notificationId) {
+        ConnectionService service = activeInstance;
+        if (service == null) {
+            return;
+        }
+        service.detachLiveInternal(notificationId);
+    }
+
     @Override
     public void onCreate() {
         super.onCreate();
         activeInstance = this;
         ensureChannel(DEFAULT_CHANNEL_NAME, DEFAULT_CHANNEL_DESCRIPTION);
+        LiveActivityController.init(this);
+        ai.vibex.mobile.live.AgentNotificationController.init(this);
         ai.vibex.mobile.vscreen.core.PhoneRpcDispatcher.init(this);
         registerScreenWakeReceiver();
     }
@@ -166,7 +203,36 @@ public final class ConnectionService extends Service {
             channelName = nonBlankOrDefault(name, DEFAULT_CHANNEL_NAME);
             channelDescription = nonBlankOrDefault(desc, DEFAULT_CHANNEL_DESCRIPTION);
         }
+        synchronized (fgLock) {
+            lastContentText = contentText;
+            lastChannelName = channelName;
+            lastChannelDescription = channelDescription;
+        }
         ensureChannel(channelName, channelDescription);
+        LiveActivityController.ActiveLiveCard activeLive =
+                LiveActivityController.currentActiveNotification();
+        if (activeLive != null) {
+            boolean attached = startForegroundForId(
+                    activeLive.notificationId, activeLive.notification);
+            if (attached) {
+                synchronized (fgLock) {
+                    activeForegroundNotificationId = activeLive.notificationId;
+                }
+                cancelNotificationQuietly(NOTIFICATION_ID);
+                syncPowerLocks();
+                return START_STICKY;
+            }
+        }
+        Notification notification = buildFallbackNotification(contentText);
+        startForegroundCompat(notification);
+        synchronized (fgLock) {
+            activeForegroundNotificationId = NOTIFICATION_ID;
+        }
+        syncPowerLocks();
+        return START_STICKY;
+    }
+
+    private Notification buildFallbackNotification(String contentText) {
         Intent open = new Intent(this, MainActivity.class)
                 .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
         PendingIntent content = PendingIntent.getActivity(
@@ -176,8 +242,8 @@ public final class ConnectionService extends Service {
                 this, 1, stopAiIntent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         Notification.Action stopAiAction = new Notification.Action.Builder(
                 null, "Stop AI", stopAiPending).build();
-        Notification notification = new Notification.Builder(this, CHANNEL_ID)
-                .setSmallIcon(android.R.drawable.stat_notify_sync)
+        return new Notification.Builder(this, CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_vibex_notification)
                 .setContentTitle("Vibex")
                 .setContentText(contentText)
                 .setCategory(Notification.CATEGORY_SERVICE)
@@ -187,9 +253,88 @@ public final class ConnectionService extends Service {
                 .setOngoing(true)
                 .setShowWhen(false)
                 .build();
-        startForegroundCompat(notification);
+    }
+
+    private void attachLiveInternal(int notificationId, Notification notification) {
+        synchronized (fgLock) {
+            if (activeInstance != this) {
+                return;
+            }
+            if (!startForegroundForId(notificationId, notification)) {
+                return;
+            }
+            activeForegroundNotificationId = notificationId;
+        }
+        cancelNotificationQuietly(NOTIFICATION_ID);
         syncPowerLocks();
-        return START_STICKY;
+    }
+
+    private void detachLiveInternal(int notificationId) {
+        String contentText;
+        String channelName;
+        String channelDescription;
+        synchronized (fgLock) {
+            if (activeInstance != this || activeForegroundNotificationId != notificationId) {
+                return;
+            }
+            contentText = lastContentText;
+            channelName = lastChannelName;
+            channelDescription = lastChannelDescription;
+        }
+        ensureChannel(channelName, channelDescription);
+        Notification fallback = buildFallbackNotification(contentText);
+        try {
+            startForegroundCompat(fallback);
+            synchronized (fgLock) {
+                if (activeInstance == this && activeForegroundNotificationId == notificationId) {
+                    activeForegroundNotificationId = NOTIFICATION_ID;
+                }
+            }
+        } catch (Throwable ignored) {
+            try {
+                stopForeground(STOP_FOREGROUND_DETACH);
+            } catch (Throwable ignoredStop) {
+            }
+            synchronized (fgLock) {
+                if (activeInstance == this && activeForegroundNotificationId == notificationId) {
+                    activeForegroundNotificationId = 0;
+                }
+            }
+        }
+        syncPowerLocks();
+    }
+
+    private boolean startForegroundForId(int notificationId, Notification notification) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                int fullType = ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING
+                        | ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE;
+                try {
+                    startForeground(notificationId, notification, fullType);
+                    return true;
+                } catch (SecurityException ignored) {
+                    startForeground(
+                            notificationId,
+                            notification,
+                            ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING);
+                    return true;
+                }
+            }
+            startForeground(notificationId, notification);
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private void cancelNotificationQuietly(int notificationId) {
+        try {
+            NotificationManager manager = getSystemService(NotificationManager.class);
+            if (manager != null) {
+                manager.cancel(notificationId);
+            }
+        } catch (Throwable ignored) {
+        }
     }
 
     private void startForegroundCompat(Notification notification) {
@@ -218,6 +363,7 @@ public final class ConnectionService extends Service {
             @Override
             public void onReceive(Context context, Intent intent) {
                 syncPowerLocks();
+                LiveActivityController.onScreenWake();
                 try {
                     NativeHost.nativeConnectionWake();
                 } catch (Throwable ignored) {
@@ -251,6 +397,7 @@ public final class ConnectionService extends Service {
     @Override
     public void onTaskRemoved(Intent rootIntent) {
         releasePowerLocks();
+        LiveActivityController.cancel();
         stopForeground(STOP_FOREGROUND_REMOVE);
         stopSelf();
         super.onTaskRemoved(rootIntent);
@@ -258,13 +405,20 @@ public final class ConnectionService extends Service {
 
     @Override
     public void onDestroy() {
-        if (activeInstance == this) {
-            activeInstance = null;
+        boolean detachLive;
+        synchronized (fgLock) {
+            int fgId = activeForegroundNotificationId;
+            detachLive = SingleIslandAttachPolicy.INSTANCE.shouldDetachOnStop(
+                    fgId == 0 ? null : fgId, NOTIFICATION_ID);
+            activeForegroundNotificationId = 0;
+            if (activeInstance == this) {
+                activeInstance = null;
+            }
         }
         unregisterScreenWakeReceiver();
         releasePowerLocks();
         ai.vibex.mobile.vscreen.core.PhoneRpcDispatcher.onServiceDestroyed();
-        stopForeground(STOP_FOREGROUND_REMOVE);
+        stopForeground(detachLive ? STOP_FOREGROUND_DETACH : STOP_FOREGROUND_REMOVE);
         super.onDestroy();
     }
 
@@ -274,11 +428,13 @@ public final class ConnectionService extends Service {
     }
 
     private synchronized void syncPowerLocks() {
-        boolean shouldHold = false;
-        try {
-            shouldHold = ai.vibex.mobile.vscreen.core.VScreenEngine.INSTANCE.isEnabledByUser(this);
-        } catch (Throwable ignored) {
-            shouldHold = false;
+        boolean shouldHold = LiveActivityController.hasActiveLiveSession();
+        if (!shouldHold) {
+            try {
+                shouldHold = ai.vibex.mobile.vscreen.core.VScreenEngine.INSTANCE.isEnabledByUser(this);
+            } catch (Throwable ignored) {
+                shouldHold = false;
+            }
         }
         if (shouldHold) {
             acquirePowerLocks();

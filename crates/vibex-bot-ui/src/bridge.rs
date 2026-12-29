@@ -321,6 +321,14 @@ pub struct BotSpaceThemePalette {
     pub warning: ThemeRgba,
     pub danger: ThemeRgba,
     pub danger_fg: ThemeRgba,
+    pub info: ThemeRgba,
+    pub inline_code_fg: ThemeRgba,
+    pub inline_code_bg: ThemeRgba,
+    pub chart_1: ThemeRgba,
+    pub chart_2: ThemeRgba,
+    pub chart_3: ThemeRgba,
+    pub chart_4: ThemeRgba,
+    pub chart_5: ThemeRgba,
     pub bot_bubble_bg: ThemeRgba,
     pub bot_bubble_border: ThemeRgba,
     pub user_bubble_bg: ThemeRgba,
@@ -366,6 +374,32 @@ pub enum BotRuntimeHealthTone {
     Muted,
 }
 
+/// Sort mode for the Bot & Group Room lists in the left sidebar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BotSidebarSort {
+    /// Ascending by creation time so earlier-created items stay anchored at the top.
+    #[default]
+    Created,
+    /// User-defined drag-and-drop manual order (Rooms fall back to creation time).
+    Manual,
+    /// Case-insensitive alphabetical order by display name / room title.
+    Name,
+    /// Descending by latest activity / update timestamp.
+    Updated,
+}
+
+/// Independent sort mode for a Bot's direct topics (sessions).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BotTopicSort {
+    /// Newest opened topic first (`created_at_ms DESC`), immune to background replies.
+    #[default]
+    Created,
+    /// Most recently active topic first (`updated_at_ms DESC`).
+    Updated,
+    /// Case-insensitive alphabetical order by resolved display title.
+    Name,
+}
+
 /// Per-instance Bot & Group Room slice projected into the Bot left sidebar
 /// when multi-instance `Tabs` or `Grouped` layout is active.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -393,6 +427,7 @@ pub struct BotRuntimeSectionSnapshot {
     pub custom_groups: Vec<BotSidebarGroup>,
     pub bot_group_assignments: HashMap<BotId, String>,
     pub bot_tags: HashMap<BotId, String>,
+    pub bot_order: Vec<BotId>,
 }
 
 /// Embedded brand SVG logo supplied by the desktop host for an Agent, Provider, or Model.
@@ -472,6 +507,10 @@ pub struct BotSpaceAppearance {
     pub command_enter_to_send: bool,
     /// Whether Bot message reaction badges are displayed.
     pub message_reactions_enabled: bool,
+    /// Intelligent UI rendering mode mirrored from Session settings.
+    pub intelligent_ui_mode: vibex_core::IntelligentUiMode,
+    /// Whether inline Markdown code spans render with theme-adaptive tinting.
+    pub inline_code_highlight_enabled: bool,
 }
 
 impl Default for BotSpaceAppearance {
@@ -489,6 +528,8 @@ impl Default for BotSpaceAppearance {
             content_max_width_px: Some(760.0),
             command_enter_to_send: false,
             message_reactions_enabled: true,
+            intelligent_ui_mode: vibex_core::IntelligentUiMode::Full,
+            inline_code_highlight_enabled: true,
         }
     }
 }
@@ -676,6 +717,9 @@ pub struct BotSpaceSnapshot {
 
     pub statuses: Vec<BotStatusSnapshot>,
     pub rooms: Vec<BotRoomRecord>,
+    pub sort_mode: BotSidebarSort,
+    pub topic_sort_mode: BotTopicSort,
+    pub bot_order: Vec<BotId>,
     pub pinned_keys: Vec<String>,
     pub custom_groups: Vec<BotSidebarGroup>,
     pub bot_group_assignments: HashMap<BotId, String>,
@@ -795,6 +839,21 @@ pub struct BotSpaceSnapshot {
     /// Compact 1-step `Bot 互联` (`Bot Link`) dialog state hosted inside
     /// `BotMainRoot` and driven by the desktop runtime.
     pub colleague_link_dialog: BotColleagueLinkDialogState,
+    /// Available third-party Cloud Assistant connectors (e.g. `builtin:manus`).
+    pub cloud_assistant_connectors: Vec<vibex_core::CloudAssistantConnectorSummary>,
+    /// Connected Cloud Assistant accounts synced from the authoritative runtime.
+    pub cloud_assistant_accounts: Vec<vibex_core::CloudAssistantAccountView>,
+    /// Cached remote conversations keyed by `CloudAssistantAccountId`.
+    pub cloud_assistant_conversations: HashMap<
+        vibex_core::CloudAssistantAccountId,
+        Vec<vibex_core::CloudAssistantConversationView>,
+    >,
+    /// Active & recent cross-Bot Cloud Assistant handoff tickets.
+    pub cloud_assistant_handoffs: Vec<vibex_core::CloudAssistantHandoffRecord>,
+    /// Per-(local_bot, cloud_account) outbound delegation consent grants.
+    pub cloud_assistant_grants: Vec<vibex_core::CloudAssistantHandoffGrant>,
+    /// 1-step Connect / Reconnect Cloud Assistant dialog state.
+    pub cloud_assistant_dialog: BotCloudAssistantDialogState,
     /// Direct human-to-peer-Bot chat turns for the currently open
     /// `BotSpaceViewTarget::PeerBot` session.
     pub peer_direct_messages: Vec<PeerDirectChatMessage>,
@@ -970,6 +1029,21 @@ pub struct BotColleagueLinkDialogState {
     pub incoming_lan_requests: Vec<BotIncomingLanLinkRequest>,
 }
 
+/// 1-step Connect / Reconnect Cloud Assistant dialog state hosted inside
+/// `BotMainRoot` and driven by the desktop runtime.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BotCloudAssistantDialogState {
+    pub open: bool,
+    /// When `Some`, the dialog refreshes credentials for this existing account
+    /// instead of creating a new Cloud Assistant Bot.
+    pub reconnect_account_id: Option<vibex_core::CloudAssistantAccountId>,
+    /// Currently selected connector in the multi-connector picker (`None`
+    /// defaults to built-in Manus or the first registered connector).
+    pub selected_connector_id: Option<vibex_core::CloudAssistantConnectorId>,
+    pub busy: bool,
+    pub error: Option<String>,
+}
+
 /// Remote instance grant drafted during Bot creation before a `BotId` exists.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BotCreateRemoteGrantDraft {
@@ -1053,6 +1127,19 @@ impl BotSpaceSnapshot {
             return self.direct_home_sessions.as_slice();
         }
         &[]
+    }
+
+    /// Returns all known direct topics for `bot_id` sorted according to
+    /// [`Self::topic_sort_mode`], keeping the main home topic pinned first and
+    /// archived subtopics grouped at the bottom.
+    pub fn sorted_topics_for_bot(
+        &self,
+        bot_id: &BotId,
+        bot_name: &str,
+    ) -> Vec<BotHomeSessionSummary> {
+        let mut topics = self.topics_for_bot(bot_id).to_vec();
+        crate::sidebar::sort_bot_topics(&mut topics, bot_name, self.locale, self.topic_sort_mode);
+        topics
     }
 
     /// Returns true if an outbound direct send is currently in flight for `bot_id`.
@@ -1218,6 +1305,7 @@ impl BotSpaceSnapshot {
             appearance: self.appearance.clone(),
             statuses: self.statuses.clone(),
             rooms: self.rooms.clone(),
+            topic_sort_mode: self.topic_sort_mode,
             pinned_keys: self.pinned_keys.clone(),
             custom_groups: self.custom_groups.clone(),
             bot_group_assignments: self.bot_group_assignments.clone(),
@@ -1261,6 +1349,12 @@ impl BotSpaceSnapshot {
             bot_peer_link_overrides: self.bot_peer_link_overrides.clone(),
             room_shared_items: self.room_shared_items.clone(),
             colleague_link_dialog: self.colleague_link_dialog.clone(),
+            cloud_assistant_connectors: self.cloud_assistant_connectors.clone(),
+            cloud_assistant_accounts: self.cloud_assistant_accounts.clone(),
+            cloud_assistant_conversations: self.cloud_assistant_conversations.clone(),
+            cloud_assistant_handoffs: self.cloud_assistant_handoffs.clone(),
+            cloud_assistant_grants: self.cloud_assistant_grants.clone(),
+            cloud_assistant_dialog: self.cloud_assistant_dialog.clone(),
             peer_direct_messages: self.peer_direct_messages.clone(),
             peer_direct_sending: self.peer_direct_sending,
             inbound_peer_links: self.inbound_peer_links.clone(),
@@ -1293,6 +1387,9 @@ impl BotSpaceSnapshot {
             sending_session_ids: self.sending_session_ids.clone(),
             statuses: self.statuses.clone(),
             rooms: self.rooms.clone(),
+            sort_mode: self.sort_mode,
+            topic_sort_mode: self.topic_sort_mode,
+            bot_order: self.bot_order.clone(),
             pinned_keys: self.pinned_keys.clone(),
             custom_groups: self.custom_groups.clone(),
             bot_group_assignments: self.bot_group_assignments.clone(),
@@ -1307,6 +1404,7 @@ impl BotSpaceSnapshot {
             target: self.target.clone(),
             peer_instances: self.peer_instances.clone(),
             remote_peer_bots: self.remote_peer_bots.clone(),
+            cloud_assistant_accounts: self.cloud_assistant_accounts.clone(),
             multi_instance_mode: self.multi_instance_mode,
             selected_runtime_id: self.selected_runtime_id.clone(),
             runtime_sections: self.runtime_sections.clone(),
@@ -1424,6 +1522,16 @@ pub enum BotSpaceCommand {
     AssignBotGroup {
         bot_id: BotId,
         group_id: Option<String>,
+    },
+    SetBotSidebarSort(BotSidebarSort),
+    SetBotTopicSort(BotTopicSort),
+    /// Persists a manual drag-and-drop Bot order, switches the sidebar list
+    /// sort mode to [`BotSidebarSort::Manual`], and optionally updates the
+    /// dragged Bots' custom group assignment in the same drop action.
+    ReorderBots {
+        bot_order: Vec<BotId>,
+        moved_bot_ids: Vec<BotId>,
+        target_group_id: Option<Option<String>>,
     },
     SetBotTag {
         bot_id: BotId,
@@ -1950,6 +2058,60 @@ pub enum BotSpaceCommand {
         room_id: String,
         item_id: String,
     },
+    /// Opens the 1-step Connect (or Reconnect) Cloud Assistant dialog.
+    OpenCloudAssistantDialog {
+        reconnect_account_id: Option<vibex_core::CloudAssistantAccountId>,
+        connector_id: Option<vibex_core::CloudAssistantConnectorId>,
+    },
+    /// Switches the active connector inside the open Connect dialog.
+    SelectCloudAssistantConnector(vibex_core::CloudAssistantConnectorId),
+    /// Jumps from Bot Space to Config Center → Plugins (either Connector
+    /// Marketplace discovery or a specific installed connector plugin detail).
+    OpenPluginsConnectors {
+        plugin_id: Option<String>,
+    },
+    /// Launches host-managed OAuth sign-in for a plugin-contributed Cloud
+    /// Assistant connector directly from the Connect dialog.
+    StartPluginOAuthForConnector {
+        plugin_id: String,
+    },
+    /// Closes the Connect / Reconnect Cloud Assistant dialog.
+    CloseCloudAssistantDialog,
+    /// Connects a third-party Cloud Assistant account (e.g. Manus API key).
+    ConnectCloudAssistant(vibex_core::CloudAssistantConnectRequest),
+    /// Refreshes credentials for an existing Cloud Assistant account.
+    ReconnectCloudAssistant(vibex_core::CloudAssistantReconnectRequest),
+    /// Disconnects a Cloud Assistant locally without deleting remote history.
+    DisconnectCloudAssistant {
+        account_id: vibex_core::CloudAssistantAccountId,
+    },
+    /// Updates display name, accent color, proactive alerts, or pause state.
+    UpdateCloudAssistantAccount(vibex_core::CloudAssistantAccountUpdateRequest),
+    /// Refreshes the remote conversation list for a Cloud Assistant account.
+    RefreshCloudAssistantConversations {
+        account_id: vibex_core::CloudAssistantAccountId,
+    },
+    /// Opens a remote conversation as a local `CloudMirror` session.
+    OpenCloudAssistantConversation(vibex_core::CloudAssistantOpenConversationRequest),
+    /// Resets sync backoff and immediately syncs a Cloud Assistant account.
+    RetryCloudAssistantSync {
+        account_id: vibex_core::CloudAssistantAccountId,
+    },
+    /// Requests cancellation of the active remote turn when supported.
+    CancelCloudAssistantTurn {
+        account_id: vibex_core::CloudAssistantAccountId,
+        session_id: Option<VibexSessionId>,
+    },
+    /// Resolves a pending Cloud Assistant approval ticket in `Needs you`.
+    ResolveCloudAssistantApproval(vibex_core::CloudAssistantResolveApprovalRequest),
+    /// Confirms, edits-and-sends, or declines an outbound handoff in `Needs you`.
+    ResolveCloudAssistantHandoffConsent(vibex_core::CloudAssistantResolveHandoffConsentRequest),
+    /// Cancels an active local-Bot -> Cloud Assistant handoff.
+    CancelCloudAssistantHandoff {
+        handoff_id: String,
+    },
+    /// Updates or revokes a per-(local_bot, cloud_account) delegation grant.
+    UpdateCloudAssistantHandoffGrant(vibex_core::CloudAssistantHandoffGrantRequest),
     HandOverWorkspace {
         bot_id: BotId,
         workspace_id: WorkspaceId,
@@ -2545,6 +2707,8 @@ mod tests {
                 slug: "alpha".to_string(),
                 name: "Alpha".to_string(),
                 description: String::new(),
+                backing_kind: Default::default(),
+                cloud_assistant_account_id: None,
                 template_id: None,
                 avatar: BotAvatar::default(),
                 reply_style: BotReplyStyle::default(),

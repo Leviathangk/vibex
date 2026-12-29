@@ -63,6 +63,7 @@ use crate::adapter::{
     ProviderRuntimeMcpServer, ProviderRuntimeMcpTransport, ProviderRuntimeResources,
     ProviderRuntimeSkill, ProviderSessionEvent, ProviderSessionHandle, ProviderSteerOutcome,
     ProviderSteerRequest, ProviderTurnExecutionIdentity, ProviderTurnRequest, ProviderTurnResult,
+    provider_error_allows_runtime_rebuild_retry,
 };
 use crate::context_bridge::{ContextBridgeService, PreparedContextBridge};
 use crate::delegation::AGENT_DELEGATION_MCP_SERVER_ID;
@@ -141,6 +142,10 @@ struct TimelineCompactionSweep {
     pending: VecDeque<VibexSessionId>,
     /// The session being swept and the sequence the next chunk starts at.
     current: Option<TimelineCompactionCursor>,
+    /// True when the last selector query returned fewer than a full batch,
+    /// meaning every eligible historical session was already returned and
+    /// draining `pending` settles the sweep without a redundant second scan.
+    selector_exhausted: bool,
 }
 
 /// One session's place in the sweep.
@@ -300,6 +305,10 @@ pub struct AgentManager {
     /// the manager; the mutex serialises the synchronous writes the way
     /// SQLite's own write lock would.
     stream_writer: StdMutex<Option<DbConnection>>,
+    /// Dedicated connection reused by the 1-second delegation deadline and
+    /// cancellation maintenance loop so idle ticks do not open a cold SQLite
+    /// connection and re-parse `sqlite_master` every second.
+    maintenance_connection: StdMutex<Option<DbConnection>>,
     context_bridge: ContextBridgeService,
     /// The out-of-turn provider event pump of each session, by the sink it
     /// reads. The pump ends when the provider drops its last sender, which
@@ -907,6 +916,7 @@ impl AgentManager {
             ui_surface_waiters: StdMutex::new(HashMap::new()),
             timeline_reader: StdMutex::new(None),
             stream_writer: StdMutex::new(None),
+            maintenance_connection: StdMutex::new(None),
             context_bridge,
             session_event_pumps: Arc::new(StdMutex::new(HashMap::new())),
             agent_initiated_turns: Arc::new(StdMutex::new(HashMap::new())),
@@ -3704,7 +3714,7 @@ impl AgentManager {
     /// running while the sweep advances is never folded underneath the live
     /// stream.
     pub fn compact_historical_timelines(&self) -> VibexResult<TimelineCompactionPass> {
-        let has_current = {
+        let (has_current, selector_exhausted) = {
             let mut sweep = self
                 .timeline_compaction_sweep
                 .lock()
@@ -3726,8 +3736,16 @@ impl AgentManager {
                     });
                 }
             }
-            sweep.current.is_some()
+            let exhausted = sweep.current.is_none() && sweep.selector_exhausted;
+            if exhausted {
+                sweep.selector_exhausted = false;
+            }
+            (sweep.current.is_some(), exhausted)
         };
+
+        if selector_exhausted {
+            return Ok(TimelineCompactionPass::settled());
+        }
 
         if !has_current {
             // Run the read-only selector scan on a dedicated connection so live
@@ -3738,6 +3756,7 @@ impl AgentManager {
                 &selector_conn,
                 TIMELINE_COMPACTION_SESSION_BATCH,
             )?;
+            let batch_exhausted = batch.len() < TIMELINE_COMPACTION_SESSION_BATCH as usize;
             let mut sweep = self
                 .timeline_compaction_sweep
                 .lock()
@@ -3750,6 +3769,7 @@ impl AgentManager {
                 });
             }
             sweep.pending = batch.into();
+            sweep.selector_exhausted = batch_exhausted;
             while let Some(session_id) = sweep.pending.pop_front() {
                 if sweep.settled.contains(&session_id) {
                     continue;
@@ -3769,6 +3789,7 @@ impl AgentManager {
             // question is coarser than the fold's. When a whole batch is
             // settled there is nothing left this sweep is willing to take, and
             // asking again would only return the same answer.
+            sweep.selector_exhausted = false;
             return Ok(TimelineCompactionPass::settled());
         }
 
@@ -3855,6 +3876,34 @@ impl AgentManager {
             Ok(value) => Ok(value),
             Err(error) => {
                 *writer = None;
+                Err(error)
+            }
+        }
+    }
+
+    /// Runs `f` against the dedicated maintenance connection used by periodic
+    /// deadline/cancellation sweeps, keeping a warm statement cache and
+    /// dropping the connection on error so the next tick recovers cleanly.
+    pub(super) fn with_maintenance_connection<R>(
+        &self,
+        f: impl FnOnce(&mut DbConnection) -> VibexResult<R>,
+    ) -> VibexResult<R> {
+        let mut guard = self
+            .maintenance_connection
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.is_none() {
+            let conn = self.open_migrated()?;
+            conn.set_prepared_statement_cache_capacity(32);
+            *guard = Some(conn);
+        }
+        let conn = guard
+            .as_mut()
+            .expect("the maintenance connection was opened just above");
+        match f(conn) {
+            Ok(value) => Ok(value),
+            Err(error) => {
+                *guard = None;
                 Err(error)
             }
         }
@@ -5901,12 +5950,12 @@ impl AgentManager {
                 "durable message submission has no committed runtime binding",
             )
         })?;
-        let usage_execution_id = message_submission_id
+        let mut usage_execution_id = message_submission_id
             .as_ref()
             .map(UsageExecutionId::from_message_submission)
             .unwrap_or_default();
-        let usage_counter_origin = self.usage_counter_origin(&conn, current_binding_id)?;
-        let (binding, expected_execution_identity, route_key) = self
+        let mut usage_counter_origin = self.usage_counter_origin(&conn, current_binding_id)?;
+        let (mut binding, mut expected_execution_identity, route_key) = self
             .durable_provider_turn_binding(
                 &conn,
                 &session,
@@ -5935,7 +5984,7 @@ impl AgentManager {
                 )
             }
         };
-        let provider = self.runtime(&route_key)?;
+        let mut provider = self.runtime(&route_key)?;
         let prepared_context_bridge: Option<PreparedContextBridge> =
             if consumes_pending_bot_context_reset {
                 // Defense-in-depth: never inject prior conversation bridge into
@@ -6164,10 +6213,12 @@ impl AgentManager {
             on_turn_dispatched(appended.clone());
         }
 
+        let (expanded_request_text, provider_attachments) =
+            vibex_core::expand_pasted_text_attachments(&request.text, &request.attachments);
         let provider_turn_text = prepared_context_bridge
             .as_ref()
-            .map(|bridge| bridge.provider_text(&request.text))
-            .unwrap_or_else(|| request.text.clone());
+            .map(|bridge| bridge.provider_text(&expanded_request_text))
+            .unwrap_or(expanded_request_text);
         // Authority-composed instructions open the prompt. They are provider
         // input only: the user timeline item above was written from
         // `request.text`, so the transcript, the auto title and search all keep
@@ -6225,17 +6276,15 @@ impl AgentManager {
         let session_title_policy =
             ProviderSessionTitlePolicy::new(apply_provider_session_title, prompt_context)
                 .with_agent_title_epoch(self.agent_title_epoch(&session.id));
-        let pump_provider = Arc::clone(&provider);
-        let pump_binding = binding.clone();
-        self.ensure_session_event_pump(&pump_provider, &pump_binding)
-            .await;
-        let attempt = self
+        let mut _recovery_runtime_lease: Option<RuntimeLeaseGuard> = None;
+        self.ensure_session_event_pump(&provider, &binding).await;
+        let mut attempt = self
             .run_provider_turn_attempt(
                 &session,
-                provider,
-                binding,
-                provider_turn_text,
-                &request.attachments,
+                Arc::clone(&provider),
+                binding.clone(),
+                provider_turn_text.clone(),
+                &provider_attachments,
                 message_submission_id.clone(),
                 usage_execution_id,
                 usage_counter_origin,
@@ -6247,15 +6296,107 @@ impl AgentManager {
                 &runner,
             )
             .await;
+        if let ProviderTurnAttemptOutcome::Failure(ref failure) = attempt
+            && self.should_retry_antigravity_executor_init_failure(
+                &session,
+                failure,
+                start_interrupt_epoch,
+            )
+        {
+            tracing::warn!(
+                target: "vibex_agent",
+                session_id = %session.id,
+                binding_id = %expected_execution_identity.binding_id,
+                activation_generation = expected_execution_identity.activation_generation,
+                error_code = %failure.error.code,
+                "Antigravity turn failed during cold-start executor construction before producing output; rebuilding worker attachment and retrying prompt once"
+            );
+            match self
+                .recover_runtime_after_detached_worker_failure(
+                    &session,
+                    &required_runtime,
+                    &expected_execution_identity,
+                    start_interrupt_epoch,
+                    &mut _recovery_runtime_lease,
+                )
+                .await
+            {
+                Ok(Some((next_binding, next_identity, next_provider, next_counter_origin))) => {
+                    binding = next_binding;
+                    expected_execution_identity = next_identity;
+                    provider = next_provider;
+                    usage_counter_origin = next_counter_origin;
+                    // Allocate a fresh usage execution id so the retry attempt
+                    // writes its own usage fact row under the rebuilt
+                    // activation generation instead of colliding with the
+                    // aborted attempt's row.
+                    usage_execution_id = UsageExecutionId::new();
+                    self.ensure_session_event_pump(&provider, &binding).await;
+                    attempt = self
+                        .run_provider_turn_attempt(
+                            &session,
+                            Arc::clone(&provider),
+                            binding.clone(),
+                            provider_turn_text,
+                            &provider_attachments,
+                            message_submission_id.clone(),
+                            usage_execution_id,
+                            usage_counter_origin,
+                            Some(required_runtime.clone()),
+                            Some(expected_execution_identity.clone()),
+                            coalesce_after_sequence,
+                            session_title_policy.clone(),
+                            Some(start_interrupt_epoch),
+                            &runner,
+                        )
+                        .await;
+                }
+                Ok(None) => {
+                    attempt = ProviderTurnAttemptOutcome::Success(ProviderTurnAttemptSuccess {
+                        turn_result: ProviderTurnResult {
+                            stop_reason: Some("cancelled".to_string()),
+                            events: Vec::new(),
+                            binding_update: None,
+                            completed: false,
+                        },
+                        appended: Vec::new(),
+                        needs_input: false,
+                        execution_attribution: None,
+                    });
+                }
+                Err(recovery_error) => {
+                    if self.session_interrupted_since(&session.id, start_interrupt_epoch) {
+                        attempt = ProviderTurnAttemptOutcome::Success(ProviderTurnAttemptSuccess {
+                            turn_result: ProviderTurnResult {
+                                stop_reason: Some("cancelled".to_string()),
+                                events: Vec::new(),
+                                binding_update: None,
+                                completed: false,
+                            },
+                            appended: Vec::new(),
+                            needs_input: false,
+                            execution_attribution: None,
+                        });
+                    } else {
+                        tracing::warn!(
+                            target: "vibex_agent",
+                            session_id = %session.id,
+                            error_code = %recovery_error.code,
+                            error = %recovery_error.message,
+                            "Antigravity automatic worker rebuild failed after executor initialization error"
+                        );
+                    }
+                }
+            }
+        }
         // The turn has an attachment now; whatever the Agent does after it
         // ends reaches the session through this sink.
-        self.ensure_session_event_pump(&pump_provider, &pump_binding)
-            .await;
+        self.ensure_session_event_pump(&provider, &binding).await;
         // The Agent announces its commands once the session is live, usually
         // during this first turn. Remembering them now gives the next new
         // session of this Agent and Workspace a catalog, even if nobody opened
         // the command menu here.
-        pump_provider
+        provider
             .remember_live_command_catalog(&AgentCommandDiscoverRequest {
                 agent_id: Some(required_runtime.agent_id.clone()),
                 provider_profile_id: required_runtime.provider_profile_id().cloned(),
@@ -6513,6 +6654,107 @@ impl AgentManager {
         }
 
         Ok(appended)
+    }
+
+    fn should_retry_antigravity_executor_init_failure(
+        &self,
+        session: &AgentSession,
+        failure: &ProviderTurnAttemptFailure,
+        start_interrupt_epoch: u64,
+    ) -> bool {
+        self.runtime_lifecycle.get().is_some()
+            && session.agent_id.as_str() == "antigravity"
+            && !self.session_interrupted_since(&session.id, start_interrupt_epoch)
+            && !failure.provider_output_started
+            && failure.appended.is_empty()
+            && provider_error_allows_runtime_rebuild_retry(&failure.error)
+    }
+
+    async fn recover_runtime_after_detached_worker_failure(
+        &self,
+        session: &AgentSession,
+        required_runtime: &SessionRuntimeSelection,
+        expected_execution_identity: &ProviderTurnExecutionIdentity,
+        start_interrupt_epoch: u64,
+        recovery_lease: &mut Option<RuntimeLeaseGuard>,
+    ) -> VibexResult<
+        Option<(
+            ProviderBinding,
+            ProviderTurnExecutionIdentity,
+            Arc<dyn AgentProvider>,
+            AgentUsageCounterOrigin,
+        )>,
+    > {
+        if self.session_interrupted_since(&session.id, start_interrupt_epoch) {
+            return Ok(None);
+        }
+        let lease = self
+            .materialize_turn_runtime(
+                session.id.clone(),
+                format!("antigravity-executor-recovery:{}", session.id.as_str()),
+            )
+            .await?;
+        if self.session_interrupted_since(&session.id, start_interrupt_epoch) {
+            return Ok(None);
+        }
+        let conn = self.open_migrated()?;
+        let runtime_state = AgentSessionRuntimeRepository::get_runtime_state(&conn, &session.id)?
+            .ok_or_else(|| {
+            VibexError::conflict(
+                "message_submission_runtime_state_missing",
+                "durable message submission runtime state is unavailable",
+            )
+        })?;
+        if runtime_state.desired_runtime_selection.as_ref() != Some(required_runtime)
+            || runtime_state.effective_runtime_selection.as_ref() != Some(required_runtime)
+            || runtime_state.runtime_selection_status != Some(SessionRuntimeSelectionStatus::Ready)
+            || runtime_state.pending_switch_id.is_some()
+            || runtime_state.current_agent_id.as_ref() != Some(&required_runtime.agent_id)
+        {
+            return Err(VibexError::conflict(
+                "message_submission_runtime_gate_changed",
+                "durable message submission runtime changed during recovery rebuild",
+            ));
+        }
+        let current_binding_id = runtime_state.current_binding_id.as_ref().ok_or_else(|| {
+            VibexError::conflict(
+                "message_submission_runtime_binding_missing",
+                "durable message submission has no committed runtime binding",
+            )
+        })?;
+        // Recovery may invoke a durable runtime switch (e.g., stale auth source
+        // refresh or `ForceFreshSession` for an unrestorable binding) that
+        // replaces `current_binding_id` and prepares a new pending
+        // `ContextBridgeRecord`. Never silently retry using the pre-recovery
+        // prompt text on a different binding or that bridge would be skipped
+        // and falsely marked consumed on success.
+        if current_binding_id != &expected_execution_identity.binding_id {
+            return Err(VibexError::conflict(
+                "message_submission_runtime_binding_changed",
+                "durable message submission runtime binding changed during recovery rebuild",
+            ));
+        }
+        // A genuine worker rebuild on the same binding must advance
+        // `activation_generation`; refuse to blindly retry against an
+        // un-rebuilt attachment.
+        if runtime_state.activation_generation <= expected_execution_identity.activation_generation
+        {
+            return Err(VibexError::conflict(
+                "message_submission_runtime_generation_unchanged",
+                "durable message submission runtime activation generation did not advance during recovery rebuild",
+            ));
+        }
+        let usage_counter_origin = self.usage_counter_origin(&conn, current_binding_id)?;
+        let (binding, identity, route_key) = self.durable_provider_turn_binding(
+            &conn,
+            session,
+            required_runtime,
+            current_binding_id,
+            runtime_state.activation_generation,
+        )?;
+        let provider = self.runtime(&route_key)?;
+        *recovery_lease = lease;
+        Ok(Some((binding, identity, provider, usage_counter_origin)))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -7525,44 +7767,45 @@ impl AgentManager {
     /// through the provider is therefore best effort — a browser or computer
     /// card has no native callback at all, and its answer is the row itself.
     pub async fn expire_pending_user_input_requests(&self) -> VibexResult<usize> {
-        let mut conn = self.open_migrated()?;
         let now_ms = unix_timestamp_ms();
-        let expired = PermissionRepository::list_pending_expired(&conn, now_ms, 256)?;
-        let mut count = 0;
-        let mut drained = Vec::new();
-        for request in expired {
-            if !PermissionRepository::expire(&conn, &request.id, &request.session_id, now_ms)? {
-                // Another writer answered or expired it between the list and
-                // this write; that writer owns the outcome.
-                continue;
+        let (count, drained) = self.with_maintenance_connection(|conn| {
+            let expired = PermissionRepository::list_pending_expired(conn, now_ms, 256)?;
+            let mut count = 0;
+            let mut drained = Vec::new();
+            for request in expired {
+                if !PermissionRepository::expire(conn, &request.id, &request.session_id, now_ms)? {
+                    // Another writer answered or expired it between the list and
+                    // this write; that writer owns the outcome.
+                    continue;
+                }
+                count += 1;
+                let resolution = vibex_core::PermissionResolution {
+                    request_id: request.id.clone(),
+                    session_id: request.session_id.clone(),
+                    // `PermissionResponseKind` has no "expired" variant, and the
+                    // row itself is already `Expired`; `Deny` is the honest
+                    // provider answer for a window that closed unanswered.
+                    response: vibex_core::PermissionResponseKind::Deny,
+                    responder_device_id: None,
+                    provider_resolution_id: None,
+                    note: Some("expired".to_string()),
+                    resolved_at_ms: now_ms,
+                    responder: None,
+                };
+                self.append_timeline_item(
+                    conn,
+                    &request.session_id,
+                    TimelineSource::System,
+                    TimelinePayload::PermissionResolution(resolution.clone()),
+                    None,
+                    None,
+                    TimelineRedactionState::None,
+                )?;
+                self.settle_after_user_input_resolution(conn, &request.session_id)?;
+                drained.push((request.session_id, resolution));
             }
-            count += 1;
-            let resolution = vibex_core::PermissionResolution {
-                request_id: request.id.clone(),
-                session_id: request.session_id.clone(),
-                // `PermissionResponseKind` has no "expired" variant, and the
-                // row itself is already `Expired`; `Deny` is the honest
-                // provider answer for a window that closed unanswered.
-                response: vibex_core::PermissionResponseKind::Deny,
-                responder_device_id: None,
-                provider_resolution_id: None,
-                note: Some("expired".to_string()),
-                resolved_at_ms: now_ms,
-                responder: None,
-            };
-            self.append_timeline_item(
-                &mut conn,
-                &request.session_id,
-                TimelineSource::System,
-                TimelinePayload::PermissionResolution(resolution.clone()),
-                None,
-                None,
-                TimelineRedactionState::None,
-            )?;
-            self.settle_after_user_input_resolution(&conn, &request.session_id)?;
-            drained.push((request.session_id, resolution));
-        }
-        drop(conn);
+            Ok((count, drained))
+        })?;
         for (session_id, resolution) in drained {
             self.drain_expired_permission(&session_id, resolution).await;
         }
@@ -7833,7 +8076,9 @@ impl AgentManager {
         let _ = self.dismiss_waiting_ui_surfaces_for_session(&session.id, "user_sent_message");
         let capabilities = provider
             .capabilities_for_auth_source(Some(&selection.agent_id), &selection.auth_source);
-        let base_provider_text = provider_text.unwrap_or_else(|| request.text.clone());
+        let raw_steer_text = provider_text.unwrap_or_else(|| request.text.clone());
+        let (base_provider_text, steer_attachments) =
+            vibex_core::expand_pasted_text_attachments(&raw_steer_text, &request.attachments);
         let provider_steer_text = match request.prompt_context.as_deref() {
             Some(context) if !context.trim().is_empty() => {
                 format!("{}\n\n{base_provider_text}", context.trim())
@@ -7849,7 +8094,7 @@ impl AgentManager {
                 ProviderSteerRequest {
                     session_id: session.id.clone(),
                     text: provider_steer_text,
-                    attachments: request.attachments.clone(),
+                    attachments: steer_attachments,
                     binding,
                 },
             )
@@ -10476,27 +10721,37 @@ next step, never echo runtime instructions, and never let predicting input repla
 /// The per-turn Intelligent UI nudge injected on human turns when Intelligent
 /// UI is in Native-only mode.
 const VIBEX_USE_INTELLIGENT_UI_NATIVE_PROMPT: &str = "Runtime instruction: Intelligent UI is \
-available in native mode (`vibex_render_ui` and `vibex_update_ui`). You do not need to wait for \
-the user to ask for a UI card — proactively render a native UI card whenever structured visuals \
-or interactive controls genuinely improve the answer, such as multi-field configuration or \
-confirmation forms (with `interaction: \"blocking\"` when you need the user's choices before \
-continuing), KPI/metric summaries, structured tables, native charts, side-by-side comparisons, \
-diffs, progress views, or multi-tab reports. Keep ordinary explanations, code snippets, and \
-short lists in plain Markdown, and never let a UI card replace a concise summary when helpful.";
+available in native mode (inline Markdown `ui` cards plus `vibex_render_ui` and `vibex_update_ui`). \
+For structured visuals embedded directly anywhere inside your Markdown reply, prefer fenced `ui` \
+blocks (settings one per line, then a Markdown table): `ui compare` (with `best:` for the \
+recommended option), `ui stats` (Name | Value | Change), `ui chart` (kind: bar/column/line/area/\
+stacked/share, unit:, base:), `ui usage` (What | Used | Limit | Note), `ui checks` (Name | State | \
+Detail), `ui steps` (Step | State | Detail), `ui points` (Point | Why | Figure), `ui facts` \
+(Name | Value), `ui files` (Path | +added -removed | Note), `ui links` (Name | URL | State | Note), \
+`ui timeline` (Time | What | Detail | State), `ui code` (annotated code + Mark | Note), `ui todo` \
+(What | How), `ui draft` (to, subject, --- body), `ui choice` (Option | Why | Cost), `ui ask` \
+(Question | Options | Suggested), or `ui form` (Name | Value | Unit). Put the conclusion in \
+`title:`; skip cards for short answers and use at most two inline cards per reply. Use \
+`vibex_render_ui` (with `interaction: \"blocking\"`) when you must pause and collect structured \
+form input before continuing.";
 
 /// The per-turn Intelligent UI nudge injected on human turns when Intelligent
-/// UI is in Full mode (native cards plus sandboxed HTML canvas).
+/// UI is in Full mode (inline cards, native surfaces, plus sandboxed HTML canvas).
 const VIBEX_USE_INTELLIGENT_UI_FULL_PROMPT: &str = "Runtime instruction: Intelligent UI is \
-available in full mode (`vibex_render_ui`, `vibex_update_ui`, and `vibex_render_html`). You do \
-not need to wait for the user to ask for a UI card — proactively use `vibex_render_ui` whenever \
-structured visuals or interactive controls genuinely improve the answer, such as multi-field \
-configuration or confirmation forms (with `interaction: \"blocking\"` when you need the user's \
-choices before continuing), KPI/metric summaries, structured tables, native charts, comparisons, \
-diffs, progress views, or multi-tab reports. Use `vibex_render_html` for bespoke interactive \
-visualizations that native components cannot express well, such as architecture diagrams, \
-flowcharts, interactive calculators, or custom SVG/HTML widgets (prefer `vibex_render_ui` \
-whenever native components suffice). Keep ordinary explanations, code snippets, and short lists \
-in plain Markdown, and never let a UI surface replace a concise summary when helpful.";
+available in full mode (inline Markdown `ui` cards, `vibex_render_ui`, `vibex_update_ui`, and \
+`vibex_render_html`). For structured visuals embedded directly anywhere inside your Markdown \
+reply, prefer fenced `ui` blocks (settings one per line, then a Markdown table): `ui compare` \
+(with `best:` for the recommended option), `ui stats` (Name | Value | Change), `ui chart` (kind: \
+bar/column/line/area/stacked/share, unit:, base:), `ui usage` (What | Used | Limit | Note), \
+`ui checks` (Name | State | Detail), `ui steps` (Step | State | Detail), `ui points` (Point | Why \
+| Figure), `ui facts` (Name | Value), `ui files` (Path | +added -removed | Note), `ui links` \
+(Name | URL | State | Note), `ui timeline` (Time | What | Detail | State), `ui code` (annotated \
+code + Mark | Note), `ui todo` (What | How), `ui draft` (to, subject, --- body), `ui choice` \
+(Option | Why | Cost), `ui ask` (Question | Options | Suggested), `ui form` (Name | Value | Unit), \
+or `ui app` (self-contained HTML widget). Put the conclusion in `title:`; skip cards for short \
+answers and use at most two inline cards per reply. Use `vibex_render_ui` (with \
+`interaction: \"blocking\"`) when you must pause and wait for structured user form input, and use \
+`vibex_render_html` for bespoke interactive HTML/SVG canvases that need persistent live preview.";
 
 fn intelligent_ui_prompt_for_mode(mode: vibex_core::IntelligentUiMode) -> Option<&'static str> {
     match mode {
@@ -11678,7 +11933,7 @@ mod tests {
             "Runtime instruction: as you finish this turn, when there is a natural, concrete follow-up",
             "call vibex_predict_input once with one concise predicted next user message",
             "Runtime instruction: Intelligent UI is available in full mode",
-            "proactively use `vibex_render_ui` whenever structured visuals",
+            "For structured visuals embedded directly anywhere inside your Markdown reply",
             "This session has delegated work running in child Agent sessions.",
             "never let a reaction replace your answer",
         ] {
@@ -12010,6 +12265,8 @@ mod tests {
                 slug: "nova".to_string(),
                 name: "Nova".to_string(),
                 description: String::new(),
+                backing_kind: Default::default(),
+                cloud_assistant_account_id: None,
                 template_id: None,
                 avatar: vibex_core::BotAvatar::default(),
                 reply_style: vibex_core::BotReplyStyle::default(),
@@ -13080,6 +13337,8 @@ mod tests {
                 slug: "typed-command-bot".to_string(),
                 name: "Typed Command Bot".to_string(),
                 description: String::new(),
+                backing_kind: Default::default(),
+                cloud_assistant_account_id: None,
                 template_id: None,
                 avatar: vibex_core::BotAvatar::default(),
                 reply_style: vibex_core::BotReplyStyle::default(),
@@ -21690,6 +21949,8 @@ mod tests {
                 slug: "scout".to_string(),
                 name: "Scout".to_string(),
                 description: String::new(),
+                backing_kind: Default::default(),
+                cloud_assistant_account_id: None,
                 template_id: None,
                 avatar: vibex_core::BotAvatar::default(),
                 reply_style: vibex_core::BotReplyStyle::default(),
@@ -22551,5 +22812,1280 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn antigravity_executor_init_failure_recovers_once_without_duplicating_user_message() {
+        use crate::adapter::PROVIDER_TURN_REBUILD_RETRYABLE_DIAGNOSTIC_KEY;
+
+        struct RebuildingLifecycleBackend {
+            db_path: PathBuf,
+            binding_id: RuntimeBindingId,
+            materialize_calls: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl RuntimeLifecycleBackend for RebuildingLifecycleBackend {
+            fn snapshot(
+                &self,
+                _session_id: &VibexSessionId,
+            ) -> VibexResult<RuntimeBackendSnapshot> {
+                Ok(RuntimeBackendSnapshot {
+                    materialization_status: RuntimeMaterializationStatus::NotMaterialized,
+                    attachment: None,
+                })
+            }
+
+            fn process_snapshot(
+                &self,
+                _process_id: &RuntimeProcessId,
+            ) -> VibexResult<RuntimeProcessSnapshot> {
+                unreachable!("recovery unit test does not inspect process snapshot")
+            }
+
+            async fn materialize_owner(
+                &self,
+                session_id: &VibexSessionId,
+            ) -> VibexResult<RuntimeBackendSnapshot> {
+                let call = self.materialize_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                let mut conn = open_database(&self.db_path)?;
+                let state = AgentSessionRuntimeRepository::get_runtime_state(&conn, session_id)?
+                    .expect("runtime state");
+                let binding = RuntimeBindingRepository::get(&conn, &self.binding_id)?
+                    .expect("runtime binding");
+                let next_generation = state.activation_generation + 1;
+                AgentSessionRuntimeRepository::advance_current_activation_generation(
+                    &mut conn,
+                    session_id,
+                    &self.binding_id,
+                    state.activation_generation,
+                )?;
+                let mut updated_config = binding.session_runtime_config_state.clone();
+                updated_config.applied_activation_generation = Some(next_generation);
+                RuntimeBindingRepository::compare_and_set_session_runtime_config_state(
+                    &conn,
+                    &self.binding_id,
+                    &binding.session_runtime_config_state,
+                    next_generation,
+                    &updated_config,
+                )?;
+                let process_id =
+                    RuntimeProcessId::from_opaque(format!("mock-rebuilt-process-{call}")).unwrap();
+                Ok(RuntimeBackendSnapshot {
+                    materialization_status: RuntimeMaterializationStatus::Available,
+                    attachment: Some(vibex_core::RuntimeAttachmentSnapshot {
+                        binding_id: self.binding_id.clone(),
+                        process_id,
+                        activation_generation: next_generation,
+                        status: vibex_core::RuntimeAttachmentStatus::Ready,
+                        last_event_sequence: 0,
+                        current_model: Some("gemini-neon-high".to_string()),
+                        current_mode: None,
+                        config_options: Vec::new(),
+                        active_message: None,
+                        active_tool_calls: Vec::new(),
+                        pending_permissions: Vec::new(),
+                        active_terminal_count: 0,
+                        active_background_work_count: 0,
+                        lease_counts: vibex_core::RuntimeLeaseRoleCounts::default(),
+                        usage: None,
+                    }),
+                })
+            }
+
+            async fn sweep(
+                &self,
+                _now_ms: i64,
+                _protected_targets: &[RuntimeLeaseTarget],
+            ) -> VibexResult<RuntimeSweepReport> {
+                Ok(RuntimeSweepReport::default())
+            }
+        }
+
+        struct AntigravityRecoveryProvider {
+            attempts: Mutex<Vec<i64>>,
+            stream_before_error: bool,
+        }
+
+        #[async_trait]
+        impl AgentProvider for AntigravityRecoveryProvider {
+            fn kind(&self) -> ProviderKind {
+                ProviderKind::Acp
+            }
+
+            fn capabilities(&self) -> ProviderCapabilities {
+                ProviderCapabilities::conservative(ProviderKind::Acp, "test")
+            }
+
+            async fn create_session(
+                &self,
+                _request: ProviderCreateRequest,
+            ) -> VibexResult<ProviderSessionHandle> {
+                unreachable!()
+            }
+
+            async fn resume_session(
+                &self,
+                binding: ProviderBinding,
+            ) -> VibexResult<ProviderSessionHandle> {
+                Ok(ProviderSessionHandle {
+                    binding,
+                    capabilities: ProviderCapabilities::conservative(ProviderKind::Acp, "test"),
+                })
+            }
+
+            async fn prepare_turn_execution(
+                &self,
+                _handle: &ProviderSessionHandle,
+                request: &ProviderTurnRequest,
+            ) -> VibexResult<Option<ProviderTurnExecutionIdentity>> {
+                Ok(request.execution_identity.clone())
+            }
+
+            async fn send_turn(
+                &self,
+                _handle: ProviderSessionHandle,
+                request: ProviderTurnRequest,
+            ) -> VibexResult<ProviderTurnResult> {
+                let generation = request
+                    .execution_identity
+                    .as_ref()
+                    .map(|identity| identity.activation_generation)
+                    .unwrap_or(-1);
+                let attempt_number = {
+                    let mut attempts = self.attempts.lock().unwrap();
+                    attempts.push(generation);
+                    attempts.len()
+                };
+                if attempt_number == 1 {
+                    if self.stream_before_error
+                        && let Some(sender) = request.event_sender.as_ref()
+                    {
+                        let _ = sender.send(ProviderEvent {
+                            source: TimelineSource::Provider,
+                            payload: TimelinePayload::AgentMessageDelta(
+                                vibex_core::AgentMessageDeltaPayload {
+                                    text_delta: "partial output before failure".to_string(),
+                                    chunk_index: 0,
+                                    phase: None,
+                                },
+                            ),
+                            provider_correlation_id: None,
+                            redaction_state: TimelineRedactionState::None,
+                            session_title: None,
+                        });
+                    }
+                    return Err(VibexError::provider(
+                        "antigravity_agent_execution_error",
+                        "⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M532: model not found",
+                    )
+                    .with_recovery_hint("Continue the session to retry from the failed turn")
+                    .with_diagnostic(PROVIDER_TURN_REBUILD_RETRYABLE_DIAGNOSTIC_KEY, "true"));
+                }
+                Ok(ProviderTurnResult {
+                    stop_reason: Some("end_turn".to_string()),
+                    events: vec![ProviderEvent {
+                        source: TimelineSource::Provider,
+                        payload: TimelinePayload::AgentMessage(vibex_core::AgentMessagePayload {
+                            text: "recovered reply".to_string(),
+                            is_final: true,
+                        }),
+                        provider_correlation_id: None,
+                        redaction_state: TimelineRedactionState::None,
+                        session_title: None,
+                    }],
+                    binding_update: None,
+                    completed: true,
+                })
+            }
+        }
+
+        fn init_recovery_binding(
+            conn: &mut DbConnection,
+            session_id: &VibexSessionId,
+            agent_id: &AgentId,
+            adapter_id: &AcpAdapterId,
+            selection: &SessionRuntimeSelection,
+        ) -> RuntimeBindingId {
+            let mut runtime_config = SessionRuntimeConfigState {
+                preferred_model: selection.model_id().map(str::to_string),
+                effective_model: selection.model_id().map(str::to_string),
+                ..SessionRuntimeConfigState::default()
+            };
+            runtime_config.mark_generation_if_converged(1);
+            let now = unix_timestamp_ms();
+            let binding = RuntimeBinding {
+                binding_id: RuntimeBindingId::new(),
+                session_id: session_id.clone(),
+                agent_id: agent_id.clone(),
+                transport_kind: TransportKind::Acp,
+                auth_source: selection.auth_source.clone(),
+                auth_source_revision: 1,
+                adapter_id: adapter_id.clone(),
+                adapter_version: "1.0.0".to_string(),
+                adapter_compatibility_identity: format!("{}@1", adapter_id.as_str()),
+                native_session_id: Some("native-agy-1".to_string()),
+                native_state_home_id: NativeStateHomeId::new(),
+                provider_resume_identity: None,
+                process_spawn_fingerprint: "fp-1".to_string(),
+                session_runtime_config_state: runtime_config,
+                capability_snapshot: None,
+                restore_compatibility_key: None,
+                last_context_sequence: 0,
+                last_summary_sequence: 0,
+                context_bridge_version: 0,
+                activation_generation: 1,
+                binding_state: BindingState::Current,
+                created_by_switch_id: None,
+                created_at_ms: now,
+                updated_at_ms: now,
+            };
+            let binding_id = binding.binding_id.clone();
+            AgentSessionRuntimeRepository::initialize_runtime_selection(conn, &binding, selection)
+                .unwrap();
+            binding_id
+        }
+
+        // Case 1: Antigravity zero-side-effect failure rebuilds once and recovers cleanly.
+        let db_path = temp_db_path("antigravity-manager-recover-once");
+        let workspace_root = temp_workspace_path("antigravity-manager-recover-once");
+        fs::create_dir_all(&workspace_root).unwrap();
+        let mut manager = AgentManager::new(&db_path).unwrap();
+        let mut conn = manager.open_migrated().unwrap();
+        ProviderProfileRepository::ensure_local_defaults(&conn).unwrap();
+        let (project, workspace) =
+            WorkspaceRepository::ensure(&conn, &workspace_root, WorkspaceMode::CurrentCheckout)
+                .unwrap();
+        let agent_id = AgentId::parse("antigravity").unwrap();
+        let adapter_id = AcpAdapterId::parse("antigravity-acp").unwrap();
+        let profile_id =
+            ProviderProfileId::parse(ProviderKind::Acp.local_default_profile_id().to_string())
+                .unwrap();
+        let session = insert_session(
+            &conn,
+            "antigravity recovery test",
+            &project.id,
+            &workspace.id,
+            &workspace.root_path,
+            agent_id.clone(),
+            AgentSessionState::Idle,
+        );
+        let selection = SessionRuntimeSelection::provider(
+            agent_id.clone(),
+            profile_id.clone(),
+            "gemini-neon-high",
+        );
+        let binding_id =
+            init_recovery_binding(&mut conn, &session.id, &agent_id, &adapter_id, &selection);
+        drop(conn);
+
+        let provider = Arc::new(AntigravityRecoveryProvider {
+            attempts: Mutex::new(Vec::new()),
+            stream_before_error: false,
+        });
+        manager
+            .register_runtime(
+                AgentRuntimeRouteKey {
+                    agent_id,
+                    transport_kind: TransportKind::Acp,
+                    adapter_id,
+                },
+                provider.clone(),
+            )
+            .unwrap();
+        let backend = Arc::new(RebuildingLifecycleBackend {
+            db_path: db_path.clone(),
+            binding_id,
+            materialize_calls: AtomicUsize::new(0),
+        });
+        let lifecycle = Arc::new(
+            RuntimeLifecycleService::new(backend.clone(), RuntimeLifecycleConfig::default())
+                .unwrap(),
+        );
+        manager.install_runtime_lifecycle(&lifecycle).unwrap();
+
+        let items = manager
+            .dispatch_message_direct(
+                None,
+                SendAgentMessageRequest {
+                    mentions: Vec::new(),
+                    session_id: session.id.clone(),
+                    message_idempotency_key: "manager-recover-once".to_string(),
+                    desired_runtime: selection,
+                    text: "hello antigravity".to_string(),
+                    attachments: Vec::new(),
+                    reasoning_effort: None,
+                    correlation_id: None,
+                    delivery: UserMessageDelivery::Prompt,
+                    prompt_context: None,
+                    provenance: vibex_core::MessageProvenance::HumanInput,
+                },
+            )
+            .await
+            .expect("zero-output Antigravity executor failure should recover once");
+        assert_eq!(backend.materialize_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(*provider.attempts.lock().unwrap(), vec![1, 2]);
+        assert_eq!(
+            items
+                .iter()
+                .filter(|item| matches!(item.payload, TimelinePayload::UserMessage(_)))
+                .count(),
+            1
+        );
+        assert!(items.iter().any(|item| matches!(
+            &item.payload,
+            TimelinePayload::AgentMessage(msg) if msg.text == "recovered reply" && msg.is_final
+        )));
+
+        // Case 2: If output was already streamed before the error, retry must be suppressed.
+        let provider_after_output = Arc::new(AntigravityRecoveryProvider {
+            attempts: Mutex::new(Vec::new()),
+            stream_before_error: true,
+        });
+        let db_path_2 = temp_db_path("antigravity-manager-no-retry-after-output");
+        let workspace_root_2 = temp_workspace_path("antigravity-manager-no-retry-after-output");
+        fs::create_dir_all(&workspace_root_2).unwrap();
+        let mut manager_2 = AgentManager::new(&db_path_2).unwrap();
+        let mut conn = manager_2.open_migrated().unwrap();
+        ProviderProfileRepository::ensure_local_defaults(&conn).unwrap();
+        let (project_2, workspace_2) =
+            WorkspaceRepository::ensure(&conn, &workspace_root_2, WorkspaceMode::CurrentCheckout)
+                .unwrap();
+        let agent_id_2 = AgentId::parse("antigravity").unwrap();
+        let adapter_id_2 = AcpAdapterId::parse("antigravity-acp").unwrap();
+        let profile_id_2 =
+            ProviderProfileId::parse(ProviderKind::Acp.local_default_profile_id().to_string())
+                .unwrap();
+        let session_2 = insert_session(
+            &conn,
+            "antigravity no retry after output",
+            &project_2.id,
+            &workspace_2.id,
+            &workspace_2.root_path,
+            agent_id_2.clone(),
+            AgentSessionState::Idle,
+        );
+        let selection_2 =
+            SessionRuntimeSelection::provider(agent_id_2.clone(), profile_id_2, "gemini-neon-high");
+        let binding_id_2 = init_recovery_binding(
+            &mut conn,
+            &session_2.id,
+            &agent_id_2,
+            &adapter_id_2,
+            &selection_2,
+        );
+        drop(conn);
+
+        manager_2
+            .register_runtime(
+                AgentRuntimeRouteKey {
+                    agent_id: agent_id_2,
+                    transport_kind: TransportKind::Acp,
+                    adapter_id: adapter_id_2,
+                },
+                provider_after_output.clone(),
+            )
+            .unwrap();
+        let backend_2 = Arc::new(RebuildingLifecycleBackend {
+            db_path: db_path_2.clone(),
+            binding_id: binding_id_2,
+            materialize_calls: AtomicUsize::new(0),
+        });
+        let lifecycle_2 = Arc::new(
+            RuntimeLifecycleService::new(backend_2.clone(), RuntimeLifecycleConfig::default())
+                .unwrap(),
+        );
+        manager_2.install_runtime_lifecycle(&lifecycle_2).unwrap();
+
+        let err = manager_2
+            .dispatch_message_direct(
+                None,
+                SendAgentMessageRequest {
+                    mentions: Vec::new(),
+                    session_id: session_2.id.clone(),
+                    message_idempotency_key: "manager-no-retry-after-output".to_string(),
+                    desired_runtime: selection_2,
+                    text: "hello antigravity".to_string(),
+                    attachments: Vec::new(),
+                    reasoning_effort: None,
+                    correlation_id: None,
+                    delivery: UserMessageDelivery::Prompt,
+                    prompt_context: None,
+                    provenance: vibex_core::MessageProvenance::HumanInput,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "antigravity_agent_execution_error");
+        assert_eq!(backend_2.materialize_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(*provider_after_output.attempts.lock().unwrap(), vec![1]);
+
+        cleanup_db(&db_path);
+        cleanup_db(&db_path_2);
+        let _ = fs::remove_dir_all(workspace_root);
+        let _ = fs::remove_dir_all(workspace_root_2);
+    }
+
+    #[tokio::test]
+    async fn antigravity_executor_init_recovery_aborts_retry_when_binding_replaced_or_generation_unchanged()
+     {
+        use crate::adapter::PROVIDER_TURN_REBUILD_RETRYABLE_DIAGNOSTIC_KEY;
+        use vibex_db::RuntimeSwitchReserveRequest;
+
+        #[derive(Clone)]
+        enum RecoveryBehavior {
+            ReplaceBindingWithContextBridge {
+                new_binding_id: RuntimeBindingId,
+                agent_id: AgentId,
+                adapter_id: AcpAdapterId,
+                selection: SessionRuntimeSelection,
+            },
+            KeepBindingAndGenerationUnchanged {
+                binding_id: RuntimeBindingId,
+            },
+            RebuildSameBinding {
+                binding_id: RuntimeBindingId,
+            },
+        }
+
+        struct RecoveryGuardLifecycleBackend {
+            db_path: PathBuf,
+            behavior: RecoveryBehavior,
+            materialize_calls: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl RuntimeLifecycleBackend for RecoveryGuardLifecycleBackend {
+            fn snapshot(
+                &self,
+                _session_id: &VibexSessionId,
+            ) -> VibexResult<RuntimeBackendSnapshot> {
+                Ok(RuntimeBackendSnapshot {
+                    materialization_status: RuntimeMaterializationStatus::NotMaterialized,
+                    attachment: None,
+                })
+            }
+
+            fn process_snapshot(
+                &self,
+                _process_id: &RuntimeProcessId,
+            ) -> VibexResult<RuntimeProcessSnapshot> {
+                unreachable!("recovery guard unit test does not inspect process snapshot")
+            }
+
+            async fn materialize_owner(
+                &self,
+                session_id: &VibexSessionId,
+            ) -> VibexResult<RuntimeBackendSnapshot> {
+                let call = self.materialize_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                let mut conn = open_database(&self.db_path)?;
+                let state = AgentSessionRuntimeRepository::get_runtime_state(&conn, session_id)?
+                    .expect("runtime state");
+                match &self.behavior {
+                    RecoveryBehavior::ReplaceBindingWithContextBridge {
+                        new_binding_id,
+                        agent_id,
+                        adapter_id,
+                        selection,
+                    } => {
+                        let switch_id = RuntimeSwitchId::new();
+                        let requested_config =
+                            RuntimeSwitchCoordinator::encode_requested_config(selection, None)?;
+                        RuntimeSwitchRepository::reserve(
+                            &mut conn,
+                            switch_id.clone(),
+                            &RuntimeSwitchReserveRequest {
+                                session_id: session_id.clone(),
+                                idempotency_key: format!("force-fresh-recovery-{call}"),
+                                expected_revision: state.revision,
+                                expected_current_binding_id: state.current_binding_id.clone(),
+                                desired_selection_revision: state.selection_revision,
+                                target_binding_id: Some(new_binding_id.clone()),
+                                target_agent_id: agent_id.clone(),
+                                target_adapter_id: adapter_id.clone(),
+                                target_auth_source: selection.auth_source.clone(),
+                                target_auth_source_revision: 1,
+                                requested_policy: Some(
+                                    serde_json::to_value(RuntimeSwitchPolicy::ForceFreshSession)
+                                        .unwrap(),
+                                ),
+                                active_work_policy: Some(
+                                    serde_json::to_value(RuntimeSwitchActiveWorkPolicy::default())
+                                        .unwrap(),
+                                ),
+                                requested_session_config: Some(requested_config),
+                            },
+                        )?;
+                        RuntimeSwitchRepository::advance_status(
+                            &conn,
+                            &switch_id,
+                            RuntimeSwitchStatus::Reserved,
+                            RuntimeSwitchStatus::Preparing,
+                        )?;
+                        let next_generation = state.activation_generation + 1;
+                        let now = unix_timestamp_ms();
+                        let mut target_config = SessionRuntimeConfigState {
+                            preferred_model: selection.model_id().map(str::to_string),
+                            effective_model: selection.model_id().map(str::to_string),
+                            ..SessionRuntimeConfigState::default()
+                        };
+                        target_config.mark_generation_if_converged(next_generation);
+                        let target_binding = RuntimeBinding {
+                            binding_id: new_binding_id.clone(),
+                            session_id: session_id.clone(),
+                            agent_id: agent_id.clone(),
+                            transport_kind: TransportKind::Acp,
+                            auth_source: selection.auth_source.clone(),
+                            auth_source_revision: 1,
+                            adapter_id: adapter_id.clone(),
+                            adapter_version: "1.0.0".to_string(),
+                            adapter_compatibility_identity: format!("{}@1", adapter_id.as_str()),
+                            native_session_id: Some("native-agy-fresh".to_string()),
+                            native_state_home_id: NativeStateHomeId::new(),
+                            provider_resume_identity: None,
+                            process_spawn_fingerprint: "fp-fresh".to_string(),
+                            session_runtime_config_state: target_config,
+                            capability_snapshot: None,
+                            restore_compatibility_key: None,
+                            last_context_sequence: 0,
+                            last_summary_sequence: 0,
+                            context_bridge_version: 0,
+                            activation_generation: next_generation,
+                            binding_state: BindingState::Preparing,
+                            created_by_switch_id: Some(switch_id.clone()),
+                            created_at_ms: now,
+                            updated_at_ms: now,
+                        };
+                        RuntimeBindingRepository::insert(&conn, &target_binding)?;
+                        let bridge_service = ContextBridgeService::new(&self.db_path)?;
+                        let prepared = bridge_service
+                            .prepare_for_switch(&switch_id, &target_binding)?
+                            .expect("ForceFreshSession replacement should prepare context bridge");
+                        assert!(prepared.applied_at_ms.is_none());
+                        RuntimeSwitchRepository::advance_status(
+                            &conn,
+                            &switch_id,
+                            RuntimeSwitchStatus::Preparing,
+                            RuntimeSwitchStatus::Prepared,
+                        )?;
+                        RuntimeSwitchRepository::advance_status(
+                            &conn,
+                            &switch_id,
+                            RuntimeSwitchStatus::Prepared,
+                            RuntimeSwitchStatus::Committing,
+                        )?;
+                        RuntimeSwitchRepository::commit(
+                            &mut conn,
+                            &RuntimeSwitchCommitRequest {
+                                switch_id,
+                                session_id: session_id.clone(),
+                                source_revision: state.revision,
+                                desired_selection_revision: state.selection_revision,
+                                source_binding_id: state.current_binding_id.clone(),
+                                target_binding_id: new_binding_id.clone(),
+                                target_agent_id: agent_id.clone(),
+                                effective_selection: selection.clone(),
+                            },
+                        )?;
+                        let process_id =
+                            RuntimeProcessId::from_opaque(format!("mock-replaced-process-{call}"))
+                                .unwrap();
+                        Ok(RuntimeBackendSnapshot {
+                            materialization_status: RuntimeMaterializationStatus::Available,
+                            attachment: Some(vibex_core::RuntimeAttachmentSnapshot {
+                                binding_id: new_binding_id.clone(),
+                                process_id,
+                                activation_generation: next_generation,
+                                status: vibex_core::RuntimeAttachmentStatus::Ready,
+                                last_event_sequence: 0,
+                                current_model: Some("gemini-neon-high".to_string()),
+                                current_mode: None,
+                                config_options: Vec::new(),
+                                active_message: None,
+                                active_tool_calls: Vec::new(),
+                                pending_permissions: Vec::new(),
+                                active_terminal_count: 0,
+                                active_background_work_count: 0,
+                                lease_counts: vibex_core::RuntimeLeaseRoleCounts::default(),
+                                usage: None,
+                            }),
+                        })
+                    }
+                    RecoveryBehavior::KeepBindingAndGenerationUnchanged { binding_id } => {
+                        let process_id =
+                            RuntimeProcessId::from_opaque(format!("mock-stale-process-{call}"))
+                                .unwrap();
+                        Ok(RuntimeBackendSnapshot {
+                            materialization_status: RuntimeMaterializationStatus::Available,
+                            attachment: Some(vibex_core::RuntimeAttachmentSnapshot {
+                                binding_id: binding_id.clone(),
+                                process_id,
+                                activation_generation: state.activation_generation,
+                                status: vibex_core::RuntimeAttachmentStatus::Ready,
+                                last_event_sequence: 0,
+                                current_model: Some("gemini-neon-high".to_string()),
+                                current_mode: None,
+                                config_options: Vec::new(),
+                                active_message: None,
+                                active_tool_calls: Vec::new(),
+                                pending_permissions: Vec::new(),
+                                active_terminal_count: 0,
+                                active_background_work_count: 0,
+                                lease_counts: vibex_core::RuntimeLeaseRoleCounts::default(),
+                                usage: None,
+                            }),
+                        })
+                    }
+                    RecoveryBehavior::RebuildSameBinding { binding_id } => {
+                        let binding = RuntimeBindingRepository::get(&conn, binding_id)?
+                            .expect("runtime binding");
+                        let next_generation = state.activation_generation + 1;
+                        AgentSessionRuntimeRepository::advance_current_activation_generation(
+                            &mut conn,
+                            session_id,
+                            binding_id,
+                            state.activation_generation,
+                        )?;
+                        let mut updated_config = binding.session_runtime_config_state.clone();
+                        updated_config.applied_activation_generation = Some(next_generation);
+                        RuntimeBindingRepository::compare_and_set_session_runtime_config_state(
+                            &conn,
+                            binding_id,
+                            &binding.session_runtime_config_state,
+                            next_generation,
+                            &updated_config,
+                        )?;
+                        let process_id =
+                            RuntimeProcessId::from_opaque(format!("mock-rebuilt-process-{call}"))
+                                .unwrap();
+                        Ok(RuntimeBackendSnapshot {
+                            materialization_status: RuntimeMaterializationStatus::Available,
+                            attachment: Some(vibex_core::RuntimeAttachmentSnapshot {
+                                binding_id: binding_id.clone(),
+                                process_id,
+                                activation_generation: next_generation,
+                                status: vibex_core::RuntimeAttachmentStatus::Ready,
+                                last_event_sequence: 0,
+                                current_model: Some("gemini-neon-high".to_string()),
+                                current_mode: None,
+                                config_options: Vec::new(),
+                                active_message: None,
+                                active_tool_calls: Vec::new(),
+                                pending_permissions: Vec::new(),
+                                active_terminal_count: 0,
+                                active_background_work_count: 0,
+                                lease_counts: vibex_core::RuntimeLeaseRoleCounts::default(),
+                                usage: None,
+                            }),
+                        })
+                    }
+                }
+            }
+
+            async fn sweep(
+                &self,
+                _now_ms: i64,
+                _protected_targets: &[RuntimeLeaseTarget],
+            ) -> VibexResult<RuntimeSweepReport> {
+                Ok(RuntimeSweepReport::default())
+            }
+        }
+
+        struct RecordingRecoveryProvider {
+            attempts: Mutex<Vec<(Option<RuntimeBindingId>, i64, String)>>,
+        }
+
+        #[async_trait]
+        impl AgentProvider for RecordingRecoveryProvider {
+            fn kind(&self) -> ProviderKind {
+                ProviderKind::Acp
+            }
+
+            fn capabilities(&self) -> ProviderCapabilities {
+                ProviderCapabilities::conservative(ProviderKind::Acp, "test")
+            }
+
+            async fn create_session(
+                &self,
+                _request: ProviderCreateRequest,
+            ) -> VibexResult<ProviderSessionHandle> {
+                unreachable!()
+            }
+
+            async fn resume_session(
+                &self,
+                binding: ProviderBinding,
+            ) -> VibexResult<ProviderSessionHandle> {
+                Ok(ProviderSessionHandle {
+                    binding,
+                    capabilities: ProviderCapabilities::conservative(ProviderKind::Acp, "test"),
+                })
+            }
+
+            async fn prepare_turn_execution(
+                &self,
+                _handle: &ProviderSessionHandle,
+                request: &ProviderTurnRequest,
+            ) -> VibexResult<Option<ProviderTurnExecutionIdentity>> {
+                Ok(request.execution_identity.clone())
+            }
+
+            async fn send_turn(
+                &self,
+                _handle: ProviderSessionHandle,
+                request: ProviderTurnRequest,
+            ) -> VibexResult<ProviderTurnResult> {
+                let binding_id = request
+                    .execution_identity
+                    .as_ref()
+                    .map(|identity| identity.binding_id.clone());
+                let generation = request
+                    .execution_identity
+                    .as_ref()
+                    .map(|identity| identity.activation_generation)
+                    .unwrap_or(-1);
+                let attempt_number = {
+                    let mut attempts = self.attempts.lock().unwrap();
+                    attempts.push((binding_id, generation, request.text.clone()));
+                    attempts.len()
+                };
+                if attempt_number == 1 {
+                    return Err(VibexError::provider(
+                        "antigravity_agent_execution_error",
+                        "⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M532: model not found",
+                    )
+                    .with_recovery_hint("Continue the session to retry from the failed turn")
+                    .with_diagnostic(PROVIDER_TURN_REBUILD_RETRYABLE_DIAGNOSTIC_KEY, "true"));
+                }
+                Ok(ProviderTurnResult {
+                    stop_reason: Some("end_turn".to_string()),
+                    events: vec![ProviderEvent {
+                        source: TimelineSource::Provider,
+                        payload: TimelinePayload::AgentMessage(vibex_core::AgentMessagePayload {
+                            text: "recovered reply".to_string(),
+                            is_final: true,
+                        }),
+                        provider_correlation_id: None,
+                        redaction_state: TimelineRedactionState::None,
+                        session_title: None,
+                    }],
+                    binding_update: None,
+                    completed: true,
+                })
+            }
+        }
+
+        fn seed_prior_history(conn: &mut DbConnection, session_id: &VibexSessionId) {
+            TimelineRepository::append(
+                conn,
+                session_id,
+                TimelineSource::User,
+                TimelinePayload::UserMessage(UserMessagePayload {
+                    text: "earlier user question".to_string(),
+                    ..Default::default()
+                }),
+                None,
+                None,
+                TimelineRedactionState::None,
+            )
+            .unwrap();
+            TimelineRepository::append(
+                conn,
+                session_id,
+                TimelineSource::Agent,
+                TimelinePayload::AgentMessage(vibex_core::AgentMessagePayload {
+                    text: "earlier assistant answer".to_string(),
+                    is_final: true,
+                }),
+                None,
+                None,
+                TimelineRedactionState::None,
+            )
+            .unwrap();
+        }
+
+        fn init_antigravity_binding(
+            conn: &mut DbConnection,
+            session_id: &VibexSessionId,
+            agent_id: &AgentId,
+            adapter_id: &AcpAdapterId,
+            selection: &SessionRuntimeSelection,
+            activation_generation: i64,
+        ) -> RuntimeBindingId {
+            let mut runtime_config = SessionRuntimeConfigState {
+                preferred_model: selection.model_id().map(str::to_string),
+                effective_model: selection.model_id().map(str::to_string),
+                ..SessionRuntimeConfigState::default()
+            };
+            runtime_config.mark_generation_if_converged(activation_generation);
+            let now = unix_timestamp_ms();
+            let binding = RuntimeBinding {
+                binding_id: RuntimeBindingId::new(),
+                session_id: session_id.clone(),
+                agent_id: agent_id.clone(),
+                transport_kind: TransportKind::Acp,
+                auth_source: selection.auth_source.clone(),
+                auth_source_revision: 1,
+                adapter_id: adapter_id.clone(),
+                adapter_version: "1.0.0".to_string(),
+                adapter_compatibility_identity: format!("{}@1", adapter_id.as_str()),
+                native_session_id: Some("native-agy-1".to_string()),
+                native_state_home_id: NativeStateHomeId::new(),
+                provider_resume_identity: None,
+                process_spawn_fingerprint: "fp-1".to_string(),
+                session_runtime_config_state: runtime_config,
+                capability_snapshot: None,
+                restore_compatibility_key: None,
+                last_context_sequence: 0,
+                last_summary_sequence: 0,
+                context_bridge_version: 0,
+                activation_generation,
+                binding_state: BindingState::Current,
+                created_by_switch_id: None,
+                created_at_ms: now,
+                updated_at_ms: now,
+            };
+            let binding_id = binding.binding_id.clone();
+            AgentSessionRuntimeRepository::initialize_runtime_selection(conn, &binding, selection)
+                .unwrap();
+            binding_id
+        }
+
+        // Case 1: When materialize_owner replaces current_binding_id with a fresh
+        // binding + pending ContextBridge (ForceFreshSession recovery), silent
+        // in-turn retry must abort so the original error surfaces and the new
+        // binding's pending ContextBridge stays unconsumed and readable.
+        let db_path_1 = temp_db_path("antigravity-recovery-binding-replaced");
+        let workspace_root_1 = temp_workspace_path("antigravity-recovery-binding-replaced");
+        fs::create_dir_all(&workspace_root_1).unwrap();
+        let mut manager_1 = AgentManager::new(&db_path_1).unwrap();
+        let mut conn = manager_1.open_migrated().unwrap();
+        ProviderProfileRepository::ensure_local_defaults(&conn).unwrap();
+        let (project_1, workspace_1) =
+            WorkspaceRepository::ensure(&conn, &workspace_root_1, WorkspaceMode::CurrentCheckout)
+                .unwrap();
+        let agent_id = AgentId::parse("antigravity").unwrap();
+        let adapter_id = AcpAdapterId::parse("antigravity-acp").unwrap();
+        let profile_id =
+            ProviderProfileId::parse(ProviderKind::Acp.local_default_profile_id().to_string())
+                .unwrap();
+        let session_1 = insert_session(
+            &conn,
+            "antigravity recovery binding replaced",
+            &project_1.id,
+            &workspace_1.id,
+            &workspace_1.root_path,
+            agent_id.clone(),
+            AgentSessionState::Idle,
+        );
+        seed_prior_history(&mut conn, &session_1.id);
+        let selection = SessionRuntimeSelection::provider(
+            agent_id.clone(),
+            profile_id.clone(),
+            "gemini-neon-high",
+        );
+        let original_binding_id = init_antigravity_binding(
+            &mut conn,
+            &session_1.id,
+            &agent_id,
+            &adapter_id,
+            &selection,
+            1,
+        );
+        drop(conn);
+
+        let replacement_binding_id = RuntimeBindingId::new();
+        let provider_1 = Arc::new(RecordingRecoveryProvider {
+            attempts: Mutex::new(Vec::new()),
+        });
+        manager_1
+            .register_runtime(
+                AgentRuntimeRouteKey {
+                    agent_id: agent_id.clone(),
+                    transport_kind: TransportKind::Acp,
+                    adapter_id: adapter_id.clone(),
+                },
+                provider_1.clone(),
+            )
+            .unwrap();
+        let backend_1 = Arc::new(RecoveryGuardLifecycleBackend {
+            db_path: db_path_1.clone(),
+            behavior: RecoveryBehavior::ReplaceBindingWithContextBridge {
+                new_binding_id: replacement_binding_id.clone(),
+                agent_id: agent_id.clone(),
+                adapter_id: adapter_id.clone(),
+                selection: selection.clone(),
+            },
+            materialize_calls: AtomicUsize::new(0),
+        });
+        let lifecycle_1 = Arc::new(
+            RuntimeLifecycleService::new(backend_1.clone(), RuntimeLifecycleConfig::default())
+                .unwrap(),
+        );
+        manager_1.install_runtime_lifecycle(&lifecycle_1).unwrap();
+
+        let err = manager_1
+            .dispatch_message_direct(
+                None,
+                SendAgentMessageRequest {
+                    mentions: Vec::new(),
+                    session_id: session_1.id.clone(),
+                    message_idempotency_key: "manager-recovery-binding-replaced".to_string(),
+                    desired_runtime: selection.clone(),
+                    text: "hello after cold start".to_string(),
+                    attachments: Vec::new(),
+                    reasoning_effort: None,
+                    correlation_id: None,
+                    delivery: UserMessageDelivery::Prompt,
+                    prompt_context: None,
+                    provenance: vibex_core::MessageProvenance::HumanInput,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "antigravity_agent_execution_error");
+        assert_eq!(backend_1.materialize_calls.load(Ordering::SeqCst), 1);
+        {
+            let attempts = provider_1.attempts.lock().unwrap();
+            assert_eq!(attempts.len(), 1);
+            assert_eq!(attempts[0].0.as_ref(), Some(&original_binding_id));
+            assert_eq!(attempts[0].1, 1);
+        }
+        {
+            let conn = manager_1.open_migrated().unwrap();
+            let state = AgentSessionRuntimeRepository::get_runtime_state(&conn, &session_1.id)
+                .unwrap()
+                .expect("runtime state");
+            assert_eq!(
+                state.current_binding_id.as_ref(),
+                Some(&replacement_binding_id)
+            );
+            assert_eq!(state.activation_generation, 2);
+            let pending_record =
+                ContextBridgeRepository::get_pending_for_binding(&conn, &replacement_binding_id)
+                    .unwrap()
+                    .expect("new binding context bridge must remain pending in SQLite");
+            assert!(pending_record.applied_at_ms.is_none());
+            let prepared = manager_1
+                .context_bridge
+                .pending_for_turn(
+                    &session_1.id,
+                    &replacement_binding_id,
+                    state.activation_generation,
+                )
+                .unwrap()
+                .expect("pending_for_turn must return the unconsumed bridge for the new binding");
+            assert_eq!(prepared.record.switch_id, pending_record.switch_id);
+            assert_eq!(prepared.record.target_binding_id, replacement_binding_id);
+            assert!(prepared.has_prompt_content());
+        }
+
+        // Case 2: When materialize_owner leaves activation_generation unchanged on
+        // the same binding, silent in-turn retry must also abort rather than
+        // retrying against an un-rebuilt attachment.
+        let db_path_2 = temp_db_path("antigravity-recovery-generation-unchanged");
+        let workspace_root_2 = temp_workspace_path("antigravity-recovery-generation-unchanged");
+        fs::create_dir_all(&workspace_root_2).unwrap();
+        let mut manager_2 = AgentManager::new(&db_path_2).unwrap();
+        let mut conn = manager_2.open_migrated().unwrap();
+        ProviderProfileRepository::ensure_local_defaults(&conn).unwrap();
+        let (project_2, workspace_2) =
+            WorkspaceRepository::ensure(&conn, &workspace_root_2, WorkspaceMode::CurrentCheckout)
+                .unwrap();
+        let session_2 = insert_session(
+            &conn,
+            "antigravity recovery generation unchanged",
+            &project_2.id,
+            &workspace_2.id,
+            &workspace_2.root_path,
+            agent_id.clone(),
+            AgentSessionState::Idle,
+        );
+        let binding_id_2 = init_antigravity_binding(
+            &mut conn,
+            &session_2.id,
+            &agent_id,
+            &adapter_id,
+            &selection,
+            1,
+        );
+        drop(conn);
+
+        let provider_2 = Arc::new(RecordingRecoveryProvider {
+            attempts: Mutex::new(Vec::new()),
+        });
+        manager_2
+            .register_runtime(
+                AgentRuntimeRouteKey {
+                    agent_id: agent_id.clone(),
+                    transport_kind: TransportKind::Acp,
+                    adapter_id: adapter_id.clone(),
+                },
+                provider_2.clone(),
+            )
+            .unwrap();
+        let backend_2 = Arc::new(RecoveryGuardLifecycleBackend {
+            db_path: db_path_2.clone(),
+            behavior: RecoveryBehavior::KeepBindingAndGenerationUnchanged {
+                binding_id: binding_id_2.clone(),
+            },
+            materialize_calls: AtomicUsize::new(0),
+        });
+        let lifecycle_2 = Arc::new(
+            RuntimeLifecycleService::new(backend_2.clone(), RuntimeLifecycleConfig::default())
+                .unwrap(),
+        );
+        manager_2.install_runtime_lifecycle(&lifecycle_2).unwrap();
+
+        let err_2 = manager_2
+            .dispatch_message_direct(
+                None,
+                SendAgentMessageRequest {
+                    mentions: Vec::new(),
+                    session_id: session_2.id.clone(),
+                    message_idempotency_key: "manager-recovery-generation-unchanged".to_string(),
+                    desired_runtime: selection.clone(),
+                    text: "hello stale generation".to_string(),
+                    attachments: Vec::new(),
+                    reasoning_effort: None,
+                    correlation_id: None,
+                    delivery: UserMessageDelivery::Prompt,
+                    prompt_context: None,
+                    provenance: vibex_core::MessageProvenance::HumanInput,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_2.code, "antigravity_agent_execution_error");
+        assert_eq!(backend_2.materialize_calls.load(Ordering::SeqCst), 1);
+        {
+            let attempts = provider_2.attempts.lock().unwrap();
+            assert_eq!(attempts.len(), 1);
+            assert_eq!(attempts[0].0.as_ref(), Some(&binding_id_2));
+            assert_eq!(attempts[0].1, 1);
+        }
+
+        // Case 3: When the original binding already carried a pending
+        // ContextBridge and materialize_owner genuinely rebuilds that SAME
+        // binding (advancing activation_generation), the retry delivers the
+        // bridged prompt text and record_successful_turn consumes the bridge
+        // cleanly under the advanced generation.
+        let db_path_3 = temp_db_path("antigravity-recovery-existing-bridge-consumed");
+        let workspace_root_3 = temp_workspace_path("antigravity-recovery-existing-bridge-consumed");
+        fs::create_dir_all(&workspace_root_3).unwrap();
+        let mut manager_3 = AgentManager::new(&db_path_3).unwrap();
+        let mut conn = manager_3.open_migrated().unwrap();
+        ProviderProfileRepository::ensure_local_defaults(&conn).unwrap();
+        let (project_3, workspace_3) =
+            WorkspaceRepository::ensure(&conn, &workspace_root_3, WorkspaceMode::CurrentCheckout)
+                .unwrap();
+        let session_3 = insert_session(
+            &conn,
+            "antigravity recovery existing bridge",
+            &project_3.id,
+            &workspace_3.id,
+            &workspace_3.root_path,
+            agent_id.clone(),
+            AgentSessionState::Idle,
+        );
+        seed_prior_history(&mut conn, &session_3.id);
+        let initial_binding_id_3 = init_antigravity_binding(
+            &mut conn,
+            &session_3.id,
+            &agent_id,
+            &adapter_id,
+            &selection,
+            0,
+        );
+        let bridged_binding_id = RuntimeBindingId::new();
+        let switch_id_3 = RuntimeSwitchId::new();
+        let requested_config_3 =
+            RuntimeSwitchCoordinator::encode_requested_config(&selection, None).unwrap();
+        RuntimeSwitchRepository::reserve(
+            &mut conn,
+            switch_id_3.clone(),
+            &RuntimeSwitchReserveRequest {
+                session_id: session_3.id.clone(),
+                idempotency_key: "pre-existing-bridge-switch".to_string(),
+                expected_revision: 0,
+                expected_current_binding_id: Some(initial_binding_id_3.clone()),
+                desired_selection_revision: 0,
+                target_binding_id: Some(bridged_binding_id.clone()),
+                target_agent_id: agent_id.clone(),
+                target_adapter_id: adapter_id.clone(),
+                target_auth_source: selection.auth_source.clone(),
+                target_auth_source_revision: 1,
+                requested_policy: Some(
+                    serde_json::to_value(RuntimeSwitchPolicy::ForceFreshSession).unwrap(),
+                ),
+                active_work_policy: Some(
+                    serde_json::to_value(RuntimeSwitchActiveWorkPolicy::default()).unwrap(),
+                ),
+                requested_session_config: Some(requested_config_3),
+            },
+        )
+        .unwrap();
+        RuntimeSwitchRepository::advance_status(
+            &conn,
+            &switch_id_3,
+            RuntimeSwitchStatus::Reserved,
+            RuntimeSwitchStatus::Preparing,
+        )
+        .unwrap();
+        let now = unix_timestamp_ms();
+        let mut bridged_config = SessionRuntimeConfigState {
+            preferred_model: selection.model_id().map(str::to_string),
+            effective_model: selection.model_id().map(str::to_string),
+            ..SessionRuntimeConfigState::default()
+        };
+        bridged_config.mark_generation_if_converged(1);
+        let bridged_binding = RuntimeBinding {
+            binding_id: bridged_binding_id.clone(),
+            session_id: session_3.id.clone(),
+            agent_id: agent_id.clone(),
+            transport_kind: TransportKind::Acp,
+            auth_source: selection.auth_source.clone(),
+            auth_source_revision: 1,
+            adapter_id: adapter_id.clone(),
+            adapter_version: "1.0.0".to_string(),
+            adapter_compatibility_identity: format!("{}@1", adapter_id.as_str()),
+            native_session_id: Some("native-agy-bridged".to_string()),
+            native_state_home_id: NativeStateHomeId::new(),
+            provider_resume_identity: None,
+            process_spawn_fingerprint: "fp-bridged".to_string(),
+            session_runtime_config_state: bridged_config,
+            capability_snapshot: None,
+            restore_compatibility_key: None,
+            last_context_sequence: 0,
+            last_summary_sequence: 0,
+            context_bridge_version: 0,
+            activation_generation: 1,
+            binding_state: BindingState::Preparing,
+            created_by_switch_id: Some(switch_id_3.clone()),
+            created_at_ms: now,
+            updated_at_ms: now,
+        };
+        RuntimeBindingRepository::insert(&conn, &bridged_binding).unwrap();
+        manager_3
+            .context_bridge
+            .prepare_for_switch(&switch_id_3, &bridged_binding)
+            .unwrap()
+            .expect("pre-existing bridge should be prepared");
+        RuntimeSwitchRepository::advance_status(
+            &conn,
+            &switch_id_3,
+            RuntimeSwitchStatus::Preparing,
+            RuntimeSwitchStatus::Prepared,
+        )
+        .unwrap();
+        RuntimeSwitchRepository::advance_status(
+            &conn,
+            &switch_id_3,
+            RuntimeSwitchStatus::Prepared,
+            RuntimeSwitchStatus::Committing,
+        )
+        .unwrap();
+        RuntimeSwitchRepository::commit(
+            &mut conn,
+            &RuntimeSwitchCommitRequest {
+                switch_id: switch_id_3.clone(),
+                session_id: session_3.id.clone(),
+                source_revision: 0,
+                desired_selection_revision: 0,
+                source_binding_id: Some(initial_binding_id_3),
+                target_binding_id: bridged_binding_id.clone(),
+                target_agent_id: agent_id.clone(),
+                effective_selection: selection.clone(),
+            },
+        )
+        .unwrap();
+        drop(conn);
+
+        let provider_3 = Arc::new(RecordingRecoveryProvider {
+            attempts: Mutex::new(Vec::new()),
+        });
+        manager_3
+            .register_runtime(
+                AgentRuntimeRouteKey {
+                    agent_id,
+                    transport_kind: TransportKind::Acp,
+                    adapter_id,
+                },
+                provider_3.clone(),
+            )
+            .unwrap();
+        let backend_3 = Arc::new(RecoveryGuardLifecycleBackend {
+            db_path: db_path_3.clone(),
+            behavior: RecoveryBehavior::RebuildSameBinding {
+                binding_id: bridged_binding_id.clone(),
+            },
+            materialize_calls: AtomicUsize::new(0),
+        });
+        let lifecycle_3 = Arc::new(
+            RuntimeLifecycleService::new(backend_3.clone(), RuntimeLifecycleConfig::default())
+                .unwrap(),
+        );
+        manager_3.install_runtime_lifecycle(&lifecycle_3).unwrap();
+
+        let items_3 = manager_3
+            .dispatch_message_direct(
+                None,
+                SendAgentMessageRequest {
+                    mentions: Vec::new(),
+                    session_id: session_3.id.clone(),
+                    message_idempotency_key: "manager-recovery-existing-bridge".to_string(),
+                    desired_runtime: selection,
+                    text: "follow up question".to_string(),
+                    attachments: Vec::new(),
+                    reasoning_effort: None,
+                    correlation_id: None,
+                    delivery: UserMessageDelivery::Prompt,
+                    prompt_context: None,
+                    provenance: vibex_core::MessageProvenance::HumanInput,
+                },
+            )
+            .await
+            .expect("same-binding rebuild with existing pending context bridge should recover");
+        assert_eq!(backend_3.materialize_calls.load(Ordering::SeqCst), 1);
+        assert!(items_3.iter().any(|item| matches!(
+            &item.payload,
+            TimelinePayload::AgentMessage(msg) if msg.text == "recovered reply" && msg.is_final
+        )));
+        {
+            let attempts = provider_3.attempts.lock().unwrap();
+            assert_eq!(attempts.len(), 2);
+            assert_eq!(attempts[0].0.as_ref(), Some(&bridged_binding_id));
+            assert_eq!(attempts[0].1, 1);
+            assert_eq!(attempts[1].0.as_ref(), Some(&bridged_binding_id));
+            assert_eq!(attempts[1].1, 2);
+            assert!(attempts[0].2.contains("earlier user question"));
+            assert!(attempts[1].2.contains("earlier user question"));
+        }
+        {
+            let conn = manager_3.open_migrated().unwrap();
+            assert!(
+                ContextBridgeRepository::get_pending_for_binding(&conn, &bridged_binding_id)
+                    .unwrap()
+                    .is_none()
+            );
+            let applied = ContextBridgeRepository::get_by_switch(&conn, &switch_id_3)
+                .unwrap()
+                .expect("bridge record");
+            assert!(applied.applied_at_ms.is_some());
+            assert!(
+                manager_3
+                    .context_bridge
+                    .pending_for_turn(&session_3.id, &bridged_binding_id, 2)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+
+        cleanup_db(&db_path_1);
+        cleanup_db(&db_path_2);
+        cleanup_db(&db_path_3);
+        let _ = fs::remove_dir_all(workspace_root_1);
+        let _ = fs::remove_dir_all(workspace_root_2);
+        let _ = fs::remove_dir_all(workspace_root_3);
     }
 }
