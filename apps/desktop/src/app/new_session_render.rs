@@ -975,7 +975,7 @@ impl VibexWorkbench {
     pub(in crate::app) fn render_new_session_runtime_cascade(
         &mut self,
         selection: Option<SessionRuntimeSelection>,
-        catalog: Option<Rc<SessionRuntimeOptionCatalog>>,
+        catalog: Option<Arc<SessionRuntimeOptionCatalog>>,
         compact: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -2419,7 +2419,7 @@ impl VibexWorkbench {
                                     }))
                                     .child(
                                         h_flex()
-                                            .min_h(px(112.0))
+                                            .min_h(px(132.0))
                                             .min_w_0()
                                             .items_start()
                                             .when(self.new_session_expanded, |this| this.flex_1())
@@ -2697,6 +2697,11 @@ impl VibexWorkbench {
                                                         cx,
                                                     ))
                                                     .child(self.render_new_session_rephrase_control(
+                                                        !creation_pending,
+                                                        cx,
+                                                    ))
+                                                    .child(self.render_prompt_drafts_button(
+                                                        PromptDraftTarget::NewSession,
                                                         !creation_pending,
                                                         cx,
                                                     )),

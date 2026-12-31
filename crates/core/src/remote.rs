@@ -639,6 +639,7 @@ pub enum RemoteAgentOperationKind {
     GetRuntimeSnapshot,
     GetRuntimeProcessSnapshot,
     GetSessionTokenUsage,
+    GetSessionTurnTokenUsage,
     UsageStatistics,
     GetSubscriptionQuota,
     ListSubscriptionQuotas,
@@ -1362,6 +1363,20 @@ pub struct RemoteAgentSessionTokenUsageResponse {
     pub usage: Option<crate::AgentTokenUsage>,
 }
 
+/// Per-turn token usage records for one session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAgentSessionTurnTokenUsageRequest {
+    pub auth: RemoteAuthProof,
+    pub session_id: VibexSessionId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAgentSessionTurnTokenUsageResponse {
+    pub turns: Vec<crate::AgentSessionTurnTokenUsage>,
+}
+
 /// Aggregated Agent usage for the Usage view.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1872,6 +1887,7 @@ pub enum RemoteAgentRequest {
     GetRuntimeSnapshot(RemoteAgentRuntimeSnapshotRequest),
     GetRuntimeProcessSnapshot(RemoteAgentRuntimeProcessSnapshotRequest),
     GetSessionTokenUsage(RemoteAgentSessionTokenUsageRequest),
+    GetSessionTurnTokenUsage(RemoteAgentSessionTurnTokenUsageRequest),
     UsageStatistics(RemoteAgentUsageStatisticsRequest),
     GetSubscriptionQuota(RemoteAgentSubscriptionQuotaRequest),
     ListSubscriptionQuotas(RemoteAgentSubscriptionQuotaListRequest),
@@ -1930,6 +1946,7 @@ impl RemoteAgentRequest {
             | Self::GetRuntimeSnapshot(_)
             | Self::GetRuntimeProcessSnapshot(_)
             | Self::GetSessionTokenUsage(_)
+            | Self::GetSessionTurnTokenUsage(_)
             | Self::UsageStatistics(_)
             | Self::GetSubscriptionQuota(_)
             | Self::ListSubscriptionQuotas(_)
@@ -2079,6 +2096,7 @@ impl RemoteAgentRequest {
                 RemoteAgentOperationKind::GetRuntimeProcessSnapshot
             }
             Self::GetSessionTokenUsage(_) => RemoteAgentOperationKind::GetSessionTokenUsage,
+            Self::GetSessionTurnTokenUsage(_) => RemoteAgentOperationKind::GetSessionTurnTokenUsage,
             Self::UsageStatistics(_) => RemoteAgentOperationKind::UsageStatistics,
             Self::GetSubscriptionQuota(_) => RemoteAgentOperationKind::GetSubscriptionQuota,
             Self::ListSubscriptionQuotas(_) => RemoteAgentOperationKind::ListSubscriptionQuotas,
@@ -7440,6 +7458,11 @@ pub struct RemoteSidebarOrganizationSnapshot {
     /// Repo Hub entry points when false.
     #[serde(default)]
     pub repo_hub_enabled: bool,
+    /// Whether the Desktop host currently has the Workflows experimental
+    /// feature enabled (`developer.workflows_beta`). Compact clients mirror
+    /// this gate and hide Workflows entry points when false.
+    #[serde(default)]
+    pub workflows_enabled: bool,
     /// Session ids attached to a parent conversation as side chats.
     ///
     /// Side chats belong to their parent session rather than the top-level

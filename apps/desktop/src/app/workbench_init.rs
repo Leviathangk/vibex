@@ -102,6 +102,9 @@ impl VibexWorkbench {
         if ui_state.sidebar.repo_hub_sidebar_disabled && ui_state.workbench.active_tab == "forge" {
             ui_state.workbench.active_tab = "agent".to_string();
         }
+        if !ui_state.developer.workflows_beta && ui_state.workbench.active_tab == "workflows" {
+            ui_state.workbench.active_tab = "agent".to_string();
+        }
         let initial_locale = locale::apply_locale(ui_state.appearance.locale);
         match vibex_desktop_runtime::network_proxy::initialize(&ui_state.network_proxy) {
             Ok(normalized) => ui_state.network_proxy = normalized,
@@ -296,6 +299,12 @@ impl VibexWorkbench {
         let initial_repo_hub_git_card = ui_state.workbench.repo_hub_git_branch_card;
         let initial_repo_hub_default_tab =
             repo_hub_tab_from_default(ui_state.workbench.repo_hub_default_tab);
+        let initial_repo_hub_workspace_id = ui_state
+            .workbench
+            .repo_hub_workspace_id
+            .as_deref()
+            .and_then(|id| vibex_core::WorkspaceId::parse(id).ok());
+        let initial_repo_hub_state = ui_state.workbench.repo_hub.clone();
         let code_workbench = cx.new(|cx| {
             let mut workbench = CodeWorkbench::new(
                 parent,
@@ -323,6 +332,9 @@ impl VibexWorkbench {
         let code_git_status_snapshot = code_workbench.read(cx).git_status_snapshot();
         let code_active_side_chat_session_ids =
             code_workbench.read(cx).active_side_chat_session_ids();
+        let code_active_right_rail_tool_ids = code_workbench.read(cx).active_right_rail_tool_ids();
+        let unified_right_workbench_snapshot =
+            code_workbench.read(cx).unified_right_workbench_snapshot();
         let code_right_rail = cx.new(|cx| CodeRightRail::new(code_workbench.clone(), window, cx));
         let management_view = cx.new(|cx| {
             let mut center = ManagementCenter::new(window, cx);
@@ -334,7 +346,13 @@ impl VibexWorkbench {
         let usage_view = cx.new(|_| UsageView::new());
         let forge_hub_view = cx.new(|cx| {
             let mut hub = crate::forge_hub::ForgeHubView::new(window, cx);
-            hub.set_default_tab(initial_repo_hub_default_tab, cx);
+            hub.restore_persisted_state(
+                initial_repo_hub_default_tab,
+                initial_repo_hub_workspace_id,
+                initial_repo_hub_state,
+                true,
+                cx,
+            );
             hub
         });
         let workflow_flowchart_view =
@@ -534,6 +552,7 @@ impl VibexWorkbench {
             appearance_reload_pending: false,
             sidebar_overlay_open: false,
             sidebar_hover_preview_open: false,
+            sidebar_hover_sources: 0,
             sidebar_hover_preview_suppressed_until: None,
             sidebar_hover_preview_close_task: None,
             sidebar_menu_hover_latch: false,
@@ -578,6 +597,8 @@ impl VibexWorkbench {
             pasted_text_preview_cache: crate::pasted_text_preview::PastedTextPreviewCache::default(
             ),
             reply_cards: crate::reply_cards::ReplyCardStore::default(),
+            reply_card_selection_store: cx
+                .new(|_| crate::reply_cards::ReplyCardSelectionStore::default()),
             ui_surface_html_cache: BTreeMap::new(),
             ui_surface_measured_heights: BTreeMap::new(),
             ui_surface_inline_loading: BTreeSet::new(),
@@ -767,6 +788,10 @@ impl VibexWorkbench {
             ),
             code_git_status_snapshot,
             code_active_side_chat_session_ids,
+            code_active_right_rail_tool_ids,
+            unified_right_workbench_snapshot,
+            code_git_rail: None,
+            sidebar_auto_collapsed_for_stage: false,
             title_bar_drag_move: Rc::new(Cell::new(false)),
             new_session_worktree_name_input,
             new_session_worktree_path_input,
@@ -974,6 +999,9 @@ impl VibexWorkbench {
             runtime_preference_write_fence: RuntimePreferenceWriteFence::default(),
             remote_token_usage_in_flight: None,
             token_usage_reads_in_flight: BTreeSet::new(),
+            token_usage_reads_dirty: BTreeSet::new(),
+            session_turn_usage_reads_in_flight: BTreeSet::new(),
+            session_turn_usage_reads_dirty: BTreeSet::new(),
             remote_token_usage_task: None,
             composer_runtime_menu_open: false,
             composer_runtime_menu_session_id: None,
@@ -1002,6 +1030,10 @@ impl VibexWorkbench {
             message_schedule_editor: None,
             message_schedule_open: None,
             message_schedule_task: None,
+            prompt_drafts_open: None,
+            prompt_drafts_popover: None,
+            prompt_draft_preview: None,
+            prompt_draft_undo: None,
             composer_queue: Vec::new(),
             composer_queue_serial: 0,
             composer_queue_restore_pending: false,
@@ -1562,6 +1594,37 @@ impl VibexWorkbench {
                 CodeWorkbenchEvent::OpenRemoteLocalhostUrl { url } => {
                     this.open_remote_localhost_forwarded_url(url.clone(), window, cx);
                 }
+                CodeWorkbenchEvent::OpenUnifiedRightRailToolRequested {
+                    tool_id,
+                    label,
+                    pane_id,
+                } => {
+                    this.activate_unified_right_rail_tool_from_menu(
+                        tool_id.clone(),
+                        label.clone(),
+                        pane_id.clone(),
+                        window,
+                        cx,
+                    );
+                }
+                CodeWorkbenchEvent::ToggleUnifiedPinnedFileTreeRequested => {
+                    this.toggle_unified_pinned_file_tree(cx);
+                }
+                CodeWorkbenchEvent::GitStatusLoaded {
+                    workspace_id,
+                    branch,
+                    dirty,
+                } => {
+                    this.record_active_workspace_git_status(
+                        workspace_id,
+                        branch.as_deref(),
+                        *dirty,
+                        cx,
+                    );
+                }
+                CodeWorkbenchEvent::GitRepositoryUnavailable { workspace_id } => {
+                    this.record_active_workspace_git_unavailable(workspace_id, cx);
+                }
             },
         ));
         self._agent_subscriptions.push(cx.subscribe(
@@ -1778,13 +1841,21 @@ impl VibexWorkbench {
                         hint_layer::push(window, hint_notification(kind, msg).autohide(true), cx);
                     });
                 }
-                crate::forge_hub::ForgeHubEvent::WorkspaceSelected { workspace_id } => {
+                crate::forge_hub::ForgeHubEvent::StateChanged {
+                    workspace_id,
+                    state,
+                } => {
                     if this.config_bound_runtime_id.as_deref().is_none()
                         || this.config_bound_runtime_id.as_deref() == Some(LOCAL_RUNTIME_ID)
-                        || this.workspaces.iter().any(|(_, ws)| ws.id == *workspace_id)
+                        || workspace_id.as_ref().is_some_and(|ws_id| {
+                            this.workspaces.iter().any(|(_, ws)| ws.id == *ws_id)
+                        })
                     {
-                        this.ui_state.workbench.repo_hub_workspace_id =
-                            Some(workspace_id.as_str().to_string());
+                        if let Some(workspace_id) = workspace_id {
+                            this.ui_state.workbench.repo_hub_workspace_id =
+                                Some(workspace_id.as_str().to_string());
+                        }
+                        this.ui_state.workbench.repo_hub = state.clone();
                         this.queue_ui_state();
                     }
                 }
@@ -2064,7 +2135,22 @@ impl VibexWorkbench {
     }
 
     pub(crate) fn open_workflows_from_tray(&mut self, cx: &mut Context<Self>) {
+        if !self.ui_state.developer.workflows_beta {
+            return;
+        }
         self.open_workflows(cx);
+    }
+
+    pub(crate) fn open_repo_hub_from_tray(&mut self, cx: &mut Context<Self>) {
+        self.open_forge_hub(None, None, false, cx);
+    }
+
+    pub(crate) fn open_bot_from_tray(&mut self, bot_id: vibex_core::BotId, cx: &mut Context<Self>) {
+        self.select_bot_space_bot(bot_id, cx);
+    }
+
+    pub(crate) fn open_bots_from_tray(&mut self, cx: &mut Context<Self>) {
+        self.enter_bot_mode(cx);
     }
 
     pub(crate) fn open_session_from_tray(
@@ -2072,7 +2158,19 @@ impl VibexWorkbench {
         session_id: VibexSessionId,
         cx: &mut Context<Self>,
     ) {
+        if let Some(bot_id) = self.bot_for_session(&session_id).map(|b| b.id.clone()) {
+            self.select_bot_space_topic(bot_id, session_id, cx);
+            return;
+        }
         self.focus_session_from_notification(session_id.as_str(), cx);
+    }
+
+    pub(crate) fn ensure_tray_today_usage_fresh(&mut self, cx: &mut Context<Self>) {
+        let bindings = self.all_usage_backend_bindings();
+        self.usage_view.update(cx, |usage, cx| {
+            usage.sync_today_backends(bindings, cx);
+            usage.ensure_today_statistics_fresh(cx);
+        });
     }
 
     pub(crate) fn set_tray_widgets(
@@ -2089,6 +2187,9 @@ impl VibexWorkbench {
         &self,
         cx: &gpui::App,
     ) -> crate::tray_panel::TrayPanelSnapshot {
+        use chrono::Timelike as _;
+        use vibex_core::{BotExpressionState, ChangeRequestState, CheckRollupState};
+
         let mut sessions: Vec<&AgentSession> = self
             .sessions
             .iter()
@@ -2130,11 +2231,44 @@ impl VibexWorkbench {
         let active_sessions = sessions
             .iter()
             .take(6)
-            .map(|s| crate::tray_panel::TraySessionSummary {
-                id: s.id.clone(),
-                title: s.title.clone(),
-                agent_label: s.agent_id.as_str().to_string(),
-                state: s.state,
+            .map(|s| {
+                let bot_avatar = self.bot_for_session(&s.id).map(|bot| {
+                    let expression =
+                        self.bot_shell
+                            .statuses
+                            .iter()
+                            .find(|st| st.bot.id == bot.id)
+                            .map(|st| st.expression)
+                            .unwrap_or_else(|| {
+                                if bot.paused {
+                                    BotExpressionState::Paused
+                                } else {
+                                    match s.state {
+                                        AgentSessionState::Running
+                                        | AgentSessionState::Initializing => {
+                                            BotExpressionState::Working
+                                        }
+                                        AgentSessionState::NeedsInput
+                                        | AgentSessionState::Error => BotExpressionState::NeedsYou,
+                                        _ => BotExpressionState::Idle,
+                                    }
+                                }
+                            });
+                    crate::tray_panel::TrayBotAvatarInfo {
+                        bot_id: bot.id.clone(),
+                        bot_name: bot.name.clone(),
+                        avatar: bot.avatar.clone(),
+                        expression,
+                    }
+                });
+                crate::tray_panel::TraySessionSummary {
+                    id: s.id.clone(),
+                    title: self.display_session_title(s),
+                    agent_id: s.agent_id.as_str().to_string(),
+                    agent_label: runtime_agent_label(&self.agent_snapshots, &s.agent_id),
+                    state: s.state,
+                    bot_avatar,
+                }
             })
             .collect();
 
@@ -2143,7 +2277,7 @@ impl VibexWorkbench {
             .filter(|s| s.state == AgentSessionState::NeedsInput)
             .map(|s| crate::tray_panel::TrayApprovalSummary {
                 session_id: s.id.clone(),
-                session_title: s.title.clone(),
+                session_title: self.display_session_title(s),
             })
             .collect();
         if let Some(sid) = self.timeline.session_id.clone()
@@ -2154,7 +2288,7 @@ impl VibexWorkbench {
                 .sessions
                 .iter()
                 .find(|s| s.id == sid)
-                .map(|s| s.title.clone())
+                .map(|s| self.display_session_title(s))
                 .unwrap_or_else(|| sid.as_str().to_string());
             pending_approvals.insert(
                 0,
@@ -2165,20 +2299,14 @@ impl VibexWorkbench {
             );
         }
 
-        let stats = self.usage_view.read(cx).cached_statistics();
-        let (today_tokens, total_requests, usage_buckets) = if let Some(stats) = stats {
+        let today_stats = self.usage_view.read(cx).cached_today_statistics();
+        let current_hour = chrono::Local::now().hour() as usize;
+        let (today_tokens, total_requests, usage_buckets) = if let Some(stats) = today_stats {
             let total_tokens = stats.totals.total_tokens.value.unwrap_or(0);
-            let buckets = stats
-                .trend_buckets
-                .iter()
-                .rev()
-                .take(7)
-                .rev()
-                .map(|b| crate::tray_panel::TrayUsageBucket {
-                    label: b.label.clone(),
-                    tokens: b.aggregate.total_tokens.value.unwrap_or(0),
-                })
-                .collect();
+            let buckets = crate::tray_panel::aggregate_today_usage_buckets(
+                &stats.trend_buckets,
+                current_hour,
+            );
             (total_tokens, stats.totals.requests, buckets)
         } else {
             (0, 0, Vec::new())
@@ -2213,7 +2341,179 @@ impl VibexWorkbench {
             }
         }
 
-        let workflows = self.workflow_flowchart_view.read(cx).live_summary();
+        let mut bots: Vec<crate::tray_panel::TrayBotSummary> = self
+            .bot_shell
+            .bots
+            .iter()
+            .filter(|bot| bot.archived_at_ms.is_none())
+            .map(|bot| {
+                let status = self.bot_shell.statuses.iter().find(|s| s.bot.id == bot.id);
+                let expression = status.map(|s| s.expression).unwrap_or_else(|| {
+                    if bot.paused {
+                        BotExpressionState::Paused
+                    } else {
+                        BotExpressionState::Idle
+                    }
+                });
+                let active_workers = status.map(|s| s.active_workers.len()).unwrap_or(0);
+                let needs_you_count = status.map(|s| s.needs_you.len()).unwrap_or_else(|| {
+                    self.bot_shell
+                        .needs_you
+                        .iter()
+                        .filter(|entry| entry.bot_id == bot.id)
+                        .count()
+                });
+                let unread_count = status.map(|s| s.unread_count).unwrap_or_else(|| {
+                    self.bot_shell
+                        .unread_bot_counts
+                        .get(&bot.id)
+                        .copied()
+                        .unwrap_or(0)
+                });
+                crate::tray_panel::TrayBotSummary {
+                    bot_id: bot.id.clone(),
+                    name: bot.name.clone(),
+                    avatar: bot.avatar.clone(),
+                    expression,
+                    paused: bot.paused,
+                    active_workers,
+                    needs_you_count,
+                    unread_count,
+                }
+            })
+            .collect();
+        bots.sort_by(|a, b| {
+            let rank = |bot: &crate::tray_panel::TrayBotSummary| -> u8 {
+                if bot.needs_you_count > 0 || bot.expression == BotExpressionState::NeedsYou {
+                    0
+                } else if !bot.paused && bot.expression == BotExpressionState::Working {
+                    1
+                } else if bot.unread_count > 0 {
+                    2
+                } else if !bot.paused {
+                    3
+                } else {
+                    4
+                }
+            };
+            rank(a).cmp(&rank(b)).then_with(|| a.name.cmp(&b.name))
+        });
+
+        let active_rt_id = self.runtime_registry.active_runtime_id();
+        let mut runtimes = Vec::with_capacity(1 + self.runtime_registry.runtimes.len());
+        runtimes.push(crate::tray_panel::TrayRuntimeEntry {
+            id: LOCAL_RUNTIME_ID.to_string(),
+            name: self
+                .local_runtime_name
+                .clone()
+                .filter(|n| !n.trim().is_empty())
+                .unwrap_or_else(|| locale::text("Local", "本机", "本機").to_string()),
+            route_label: locale::text("Local", "本地", "本機").to_string(),
+            state: if self.backend_binding_for_runtime(LOCAL_RUNTIME_ID).is_some()
+                || (active_rt_id == LOCAL_RUNTIME_ID && self.backend.is_some())
+            {
+                crate::tray_panel::TrayRuntimeHealthState::Online
+            } else {
+                crate::tray_panel::TrayRuntimeHealthState::Offline
+            },
+            is_active: active_rt_id == LOCAL_RUNTIME_ID,
+        });
+        for rt in &self.runtime_registry.runtimes {
+            let (state, route_label) = match self.runtime_pool.state(&rt.id) {
+                Some(crate::runtime_pool::RuntimeConnectionState::Online { route }) => (
+                    crate::tray_panel::TrayRuntimeHealthState::Online,
+                    match route {
+                        crate::runtime_pool::RuntimeRouteBadge::Ssh => "SSH",
+                        crate::runtime_pool::RuntimeRouteBadge::Wsl => "WSL",
+                        crate::runtime_pool::RuntimeRouteBadge::LocalNetwork => "LAN",
+                        crate::runtime_pool::RuntimeRouteBadge::Relay => "Relay",
+                    }
+                    .to_string(),
+                ),
+                Some(
+                    crate::runtime_pool::RuntimeConnectionState::Connecting { .. }
+                    | crate::runtime_pool::RuntimeConnectionState::Reconnecting { .. },
+                ) => (
+                    crate::tray_panel::TrayRuntimeHealthState::Connecting,
+                    locale::text("Connecting", "连接中", "連線中").to_string(),
+                ),
+                Some(crate::runtime_pool::RuntimeConnectionState::NeedsAttention { .. }) => (
+                    crate::tray_panel::TrayRuntimeHealthState::Attention,
+                    locale::text("Attention", "需处理", "需處理").to_string(),
+                ),
+                Some(crate::runtime_pool::RuntimeConnectionState::Paused) => (
+                    crate::tray_panel::TrayRuntimeHealthState::Paused,
+                    locale::text("Paused", "已暂停", "已暫停").to_string(),
+                ),
+                Some(crate::runtime_pool::RuntimeConnectionState::Offline { .. }) | None => {
+                    let is_active_connected = self
+                        .remote_client
+                        .as_ref()
+                        .is_some_and(|c| c.runtime_id == rt.id);
+                    if is_active_connected {
+                        (
+                            crate::tray_panel::TrayRuntimeHealthState::Online,
+                            if rt.credential.is_relay_only() {
+                                "Relay"
+                            } else {
+                                "Remote"
+                            }
+                            .to_string(),
+                        )
+                    } else {
+                        (
+                            crate::tray_panel::TrayRuntimeHealthState::Offline,
+                            locale::text("Offline", "离线", "離線").to_string(),
+                        )
+                    }
+                }
+            };
+            runtimes.push(crate::tray_panel::TrayRuntimeEntry {
+                id: rt.id.clone(),
+                name: rt.display_label(),
+                route_label,
+                state,
+                is_active: active_rt_id == rt.id,
+            });
+        }
+
+        let forge_view = self.forge_hub_view.read(cx);
+        let open_prs = forge_view
+            .cached_prs()
+            .iter()
+            .filter(|pr| {
+                matches!(
+                    pr.state,
+                    ChangeRequestState::Open | ChangeRequestState::Draft
+                )
+            })
+            .count();
+        let mut ci_running = 0usize;
+        let mut ci_failing = 0usize;
+        let mut ci_passing = 0usize;
+        for run in forge_view.cached_ci_runs() {
+            match run.status {
+                CheckRollupState::Pending => ci_running += 1,
+                CheckRollupState::Failing => ci_failing += 1,
+                CheckRollupState::Passing => ci_passing += 1,
+                CheckRollupState::None | CheckRollupState::Cancelled => {}
+            }
+        }
+        let repo_hub = crate::tray_panel::TrayRepoHubSummary {
+            repo_name: forge_view.cached_repo_name(),
+            open_prs,
+            ci_running,
+            ci_failing,
+            ci_passing,
+            git_pending_commits: self.git_pending_commit_count,
+        };
+
+        let workflows_enabled = self.ui_state.developer.workflows_beta;
+        let workflows = if workflows_enabled {
+            self.workflow_flowchart_view.read(cx).live_summary()
+        } else {
+            crate::workflow_flowchart::WorkflowLiveSummary::default()
+        };
         let widgets = self.ui_state.desktop_behavior.tray_widgets.clone();
 
         crate::tray_panel::TrayPanelSnapshot {
@@ -2224,7 +2524,11 @@ impl VibexWorkbench {
             total_requests,
             usage_buckets,
             quotas,
+            workflows_enabled,
             workflows,
+            bots,
+            runtimes,
+            repo_hub,
             widgets,
         }
     }
@@ -2753,6 +3057,11 @@ impl VibexWorkbench {
             self.computer_panel_embedded = Some(surface);
         }
 
+        if self.is_unified_right_panel_style() {
+            self.computer_panel_active = true;
+            self.open_unified_right_rail_tool_tab("computer".to_string(), None, None, cx);
+            return;
+        }
         self.child_agent_panel_active = false;
         self.plugin_slots.deactivate_right_rail(cx);
         self.drop_embedded_phone_panel(true);
@@ -3272,6 +3581,11 @@ impl VibexWorkbench {
             self.phone_panel.embedded_device_id = Some(device_id);
         }
 
+        if self.is_unified_right_panel_style() {
+            self.phone_panel.active = true;
+            self.open_unified_right_rail_tool_tab("phone".to_string(), None, None, cx);
+            return;
+        }
         self.child_agent_panel_active = false;
         self.computer_panel_active = false;
         self.plugin_slots.deactivate_right_rail(cx);
@@ -4856,6 +5170,7 @@ impl VibexWorkbench {
             self.message_schedule_open = None;
             self.message_schedule_editor = None;
         }
+        self.clear_prompt_drafts_popover_without_window();
     }
 
     pub(in crate::app) fn restore_parked_composer_queue(&mut self, authority: &str) {

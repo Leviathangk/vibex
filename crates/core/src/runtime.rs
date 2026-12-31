@@ -1593,6 +1593,43 @@ pub struct RuntimeLiveToolCallSnapshot {
     pub output_summary: Option<String>,
 }
 
+/// Live per-turn token counters for an active running turn.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AgentActiveTurnTokenUsage {
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub thought_tokens: Option<u64>,
+    pub cached_read_tokens: Option<u64>,
+    pub cached_write_tokens: Option<u64>,
+    pub total_tokens: Option<u64>,
+    /// Context window occupancy (`usage_update.used`) captured when this turn started.
+    pub context_start_used_tokens: Option<u64>,
+    /// Latest context window occupancy reported while this turn is running.
+    pub context_used_tokens: Option<u64>,
+    pub context_size_tokens: Option<u64>,
+}
+
+impl AgentActiveTurnTokenUsage {
+    /// Positive context-window growth observed during this turn, when both
+    /// the start baseline and a newer `used` reading are known.
+    pub fn context_delta_tokens(&self) -> Option<u64> {
+        let start = self.context_start_used_tokens?;
+        let used = self.context_used_tokens?;
+        used.checked_sub(start).filter(|&delta| delta > 0)
+    }
+
+    pub fn any_reported(&self) -> bool {
+        self.input_tokens.is_some()
+            || self.output_tokens.is_some()
+            || self.thought_tokens.is_some()
+            || self.cached_read_tokens.is_some()
+            || self.cached_write_tokens.is_some()
+            || self.total_tokens.is_some()
+            || self.context_used_tokens.is_some()
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct AgentTokenUsage {
@@ -1604,6 +1641,9 @@ pub struct AgentTokenUsage {
     pub total_tokens: Option<u64>,
     pub context_window_used_tokens: Option<u64>,
     pub context_window_size_tokens: Option<u64>,
+    /// Live per-turn token counters while a turn is currently running.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_turn: Option<Box<AgentActiveTurnTokenUsage>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2808,5 +2848,38 @@ mod tests {
         assert!(!M::AwaitingRuntime.can_transition_to(M::Dispatched));
         assert!(!M::Completed.can_transition_to(M::AwaitingRuntime));
         assert!(M::AmbiguousPromptDispatch.is_terminal());
+    }
+
+    #[test]
+    fn active_turn_context_delta_handles_growth_equality_and_shrink() {
+        let grew = AgentActiveTurnTokenUsage {
+            context_start_used_tokens: Some(10_000),
+            context_used_tokens: Some(16_400),
+            ..AgentActiveTurnTokenUsage::default()
+        };
+        assert_eq!(grew.context_delta_tokens(), Some(6_400));
+
+        let unchanged = AgentActiveTurnTokenUsage {
+            context_start_used_tokens: Some(10_000),
+            context_used_tokens: Some(10_000),
+            ..AgentActiveTurnTokenUsage::default()
+        };
+        assert_eq!(unchanged.context_delta_tokens(), None);
+
+        // Context occupancy can shrink mid-turn (e.g. after compaction);
+        // subtracting eagerly must never underflow.
+        let shrunk = AgentActiveTurnTokenUsage {
+            context_start_used_tokens: Some(40_000),
+            context_used_tokens: Some(12_000),
+            ..AgentActiveTurnTokenUsage::default()
+        };
+        assert_eq!(shrunk.context_delta_tokens(), None);
+
+        let missing = AgentActiveTurnTokenUsage {
+            context_start_used_tokens: None,
+            context_used_tokens: Some(12_000),
+            ..AgentActiveTurnTokenUsage::default()
+        };
+        assert_eq!(missing.context_delta_tokens(), None);
     }
 }

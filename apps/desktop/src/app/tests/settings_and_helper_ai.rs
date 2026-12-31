@@ -563,6 +563,11 @@ fn repo_hub_is_graduated_from_developer_beta_and_enabled_by_default() {
 
     let defaults = DesktopUiStateV1::default();
     assert!(!defaults.sidebar.repo_hub_sidebar_disabled);
+    assert!(
+        !defaults
+            .sidebar
+            .is_top_nav_item_hidden(SidebarTopNavItem::RepoHub)
+    );
     assert!(defaults.workbench.repo_hub_composer_references);
     assert!(defaults.workbench.repo_hub_git_branch_card);
 
@@ -573,14 +578,97 @@ fn repo_hub_is_graduated_from_developer_beta_and_enabled_by_default() {
         })
         .map(|(body, _)| body)
         .expect("agent sidebar should remain inspectable");
-    assert!(
-        sidebar.contains("let show_repo_hub = !self.ui_state.sidebar.repo_hub_sidebar_disabled;")
-    );
+    assert!(sidebar.contains(".is_top_nav_item_hidden(SidebarTopNavItem::RepoHub)"));
     assert!(sidebar.contains("visible_sidebar_top_nav_items"));
 
     let code_workbench = include_str!("../../code_workbench.rs");
     assert!(code_workbench.contains("pub(crate) fn set_repo_hub_enabled("));
     assert!(code_workbench.contains("if !self.repo_hub_enabled"));
+}
+
+#[gpui::test]
+fn workflows_beta_defaults_off_and_gates_sidebar_and_routing(cx: &mut TestAppContext) {
+    struct WorkflowsProbe {
+        workbench: Entity<VibexWorkbench>,
+        settings: Entity<FoundationSettings>,
+    }
+
+    impl Render for WorkflowsProbe {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+        }
+    }
+
+    assert!(!DesktopUiStateV1::default().developer.workflows_beta);
+
+    cx.update(gpui_component::init);
+    let (probe, cx) = cx.add_window_view(|window, cx| {
+        let mut ui_state = DesktopUiStateV1::default();
+        ui_state.appearance.locale = LocaleMode::En;
+        // Even if a stored state file had active_tab == "workflows", startup
+        // falls back to "agent" while Developer -> Experimental features ->
+        // Workflows is off.
+        ui_state.workbench.active_tab = "workflows".to_string();
+        let workbench =
+            cx.new(|cx| VibexWorkbench::with_initial_state(None, ui_state, None, window, cx));
+        let settings = workbench.read(cx).settings_view.clone();
+        WorkflowsProbe {
+            workbench,
+            settings,
+        }
+    });
+    cx.run_until_parked();
+    let (workbench, settings) =
+        probe.read_with(cx, |p, _| (p.workbench.clone(), p.settings.clone()));
+
+    workbench.update(cx, |wb, cx| {
+        assert!(!wb.ui_state.developer.workflows_beta);
+        assert_eq!(wb.ui_state.workbench.active_tab, "agent");
+        assert!(
+            !wb.visible_sidebar_top_nav_items()
+                .contains(&SidebarTopNavItem::Workflows),
+            "Workflows nav item must stay hidden while experimental toggle is off"
+        );
+        wb.open_workflows(cx);
+        assert_eq!(
+            wb.ui_state.workbench.active_tab, "agent",
+            "open_workflows must be a no-op while experimental toggle is off"
+        );
+    });
+
+    // Turning the experimental toggle on exposes the sidebar entry and allows
+    // opening the Workflows surface.
+    settings.update(cx, |settings, cx| {
+        settings.set_workflows_beta(true, cx);
+    });
+    cx.run_until_parked();
+
+    workbench.update(cx, |wb, cx| {
+        assert!(wb.ui_state.developer.workflows_beta);
+        assert!(
+            wb.visible_sidebar_top_nav_items()
+                .contains(&SidebarTopNavItem::Workflows),
+            "Workflows nav item must appear once experimental toggle is on"
+        );
+        wb.open_workflows(cx);
+        assert_eq!(wb.ui_state.workbench.active_tab, "workflows");
+    });
+
+    // Turning the experimental toggle back off exits the Workflows view and
+    // hides the sidebar entry again.
+    settings.update(cx, |settings, cx| {
+        settings.set_workflows_beta(false, cx);
+    });
+    cx.run_until_parked();
+
+    workbench.update(cx, |wb, _| {
+        assert!(!wb.ui_state.developer.workflows_beta);
+        assert_eq!(wb.ui_state.workbench.active_tab, "agent");
+        assert!(
+            !wb.visible_sidebar_top_nav_items()
+                .contains(&SidebarTopNavItem::Workflows)
+        );
+    });
 }
 
 #[test]
@@ -852,14 +940,18 @@ fn session_settings_own_session_layout_and_card_display_controls() {
     assert!(!appearance.contains("turn_preview_rail"));
     assert!(!appearance.contains("content_width"));
 
+    let layout_ui = include_str!("../../../../../crates/vibex-settings-ui/src/sections_layout.rs");
+    assert!(layout_ui.contains("sess.turn_preview_rail"));
+    assert!(layout_ui.contains("sess.content_width"));
+
     let session = include_str!("../../../../../crates/vibex-settings-ui/src/sections_workspace.rs")
         .split_once("pub fn render_session_page(")
         .and_then(|(_, tail)| tail.split_once("fn render_archived_session_row("))
         .map(|(body, _)| body)
         .expect("NSH session settings should remain inspectable");
-    assert!(session.contains("sess.turn_preview_rail"));
+    assert!(!session.contains("sess.turn_preview_rail"));
     assert!(session.contains("sess.show_agent_generation_status"));
-    assert!(session.contains("sess.content_width"));
+    assert!(!session.contains("sess.content_width"));
     assert!(session.contains("sess.enhanced_command_execution_display"));
     assert!(session.contains("sess.enhanced_file_operation_display"));
     assert!(session.contains("sess.auto_collapse_tool_calls"));
@@ -3110,6 +3202,62 @@ fn windows_keeps_its_system_backed_trio_on_the_right() {
     assert_eq!(layout, WindowControlLayout::right_trio());
 }
 
+#[test]
+fn window_controls_surface_matches_floating_sheets_and_frosted_glass() {
+    // Windows right caption buttons in FloatingSheets + frosted glass must sit
+    // directly on the continuous frosted backdrop without an opaque slab.
+    assert_eq!(
+        resolve_window_controls_surface(WindowControlSide::Right, true, true, false, true),
+        WindowControlsSurface {
+            transparent_bg: true,
+            frosted: true,
+            soft_divider: true,
+        }
+    );
+
+    // FloatingSheets without frosted glass still exposes the recessed Desk
+    // baseplate, so caption buttons stay transparent with standard hover fills.
+    assert_eq!(
+        resolve_window_controls_surface(WindowControlSide::Right, true, true, false, false),
+        WindowControlsSurface {
+            transparent_bg: true,
+            frosted: false,
+            soft_divider: true,
+        }
+    );
+
+    // Tiled mode keeps the right-hand title bar on the opaque page surface,
+    // even when the left sidebar uses frosted glass.
+    assert_eq!(
+        resolve_window_controls_surface(WindowControlSide::Right, false, true, false, true),
+        WindowControlsSurface {
+            transparent_bg: false,
+            frosted: false,
+            soft_divider: false,
+        }
+    );
+
+    // Left caption buttons over an open frosted sidebar in Tiled mode share
+    // the frosted glass surface, while a collapsed sidebar falls back to the
+    // opaque title-bar plate.
+    assert_eq!(
+        resolve_window_controls_surface(WindowControlSide::Left, false, true, false, true),
+        WindowControlsSurface {
+            transparent_bg: true,
+            frosted: true,
+            soft_divider: true,
+        }
+    );
+    assert_eq!(
+        resolve_window_controls_surface(WindowControlSide::Left, false, false, false, true),
+        WindowControlsSurface {
+            transparent_bg: false,
+            frosted: false,
+            soft_divider: false,
+        }
+    );
+}
+
 /// An icon path that is not in the asset bundle resolves to nothing, with no
 /// error and no placeholder, so a missing registration would silently drop a
 /// caption glyph at runtime.
@@ -3178,6 +3326,10 @@ fn every_settings_navigation_icon_is_bundled() {
     let sections = [
         (SettingsSection::General, IconName::Settings2.path()),
         (SettingsSection::Appearance, IconName::Palette.path()),
+        (
+            SettingsSection::Layout,
+            "icons/vibex/sidebar-left.svg".into(),
+        ),
         (
             SettingsSection::Shortcuts,
             "icons/vibex/keyboard.svg".into(),
@@ -3599,6 +3751,7 @@ fn phase4_three_tier_config_scope_picker_and_cross_instance_search() {
     let client_local = [
         SettingsSection::General,
         SettingsSection::Appearance,
+        SettingsSection::Layout,
         SettingsSection::Workbench,
         SettingsSection::Bot,
         SettingsSection::RepoHub,
@@ -4377,12 +4530,11 @@ fn title_bar_presents_session_context_and_actions() {
     assert!(!title_bar.contains("cx.theme().border"));
 
     let sidebar = &title_bar[sidebar_start..main_start];
-    // The control cluster owns no surface of its own while the rail is open:
-    // the rail behind it shows through, and the controls keep the shared
-    // chrome metrics. A collapsed rail is the one state that needs one, and
-    // it takes the page the rest of the strip paints rather than a surface
-    // of its own choosing.
-    assert!(sidebar.contains(".when(!sidebar_inline_open, |this| {"));
+    // The control cluster owns no surface of its own while the rail is open,
+    // an activity rail is docked, or FloatingSheets exposes the continuous Desk
+    // backdrop. In Tiled Classic mode with a collapsed rail, it takes the page
+    // surface the rest of the strip paints.
+    assert!(sidebar.contains("!sidebar_inline_open && !activity_rail_docked && !floating_sheets"));
     assert!(sidebar.contains(".bg(cx.theme().background)"));
     assert!(!sidebar.contains(".border_r_1()"));
     assert!(sidebar.contains(".px(px(TITLE_BAR_CLUSTER_PAD))"));
@@ -4393,8 +4545,10 @@ fn title_bar_presents_session_context_and_actions() {
     assert!(!sidebar.contains("title-workspace-context"));
 
     let main = &title_bar[main_start..];
-    // The workbench end of the strip paints the page surface so scrolled
-    // content dissolves smoothly beneath it via the top fade veil.
+    // The workbench end of the strip paints the page surface in Tiled mode so
+    // scrolled content dissolves smoothly beneath it via the top fade veil,
+    // while FloatingSheets lets the Desk backdrop show through.
+    assert!(main.contains(".when(!floating_sheets, |this| {"));
     assert!(main.contains(".bg(cx.theme().background)"));
     assert!(main.contains(".text_color(cx.theme().foreground)"));
     assert!(main.contains("title-session-title"));
@@ -4584,13 +4738,12 @@ fn worktree_session_ui_keeps_project_location_and_hierarchy_controls_separate() 
     assert!(sidebar.contains("SidebarHierarchyMode::Detailed"));
     assert!(sidebar.contains("NewSessionOpenTarget::Workspace"));
     assert!(sidebar.contains("icons/vibex/git-branch.svg"));
-    let workbench_ui =
-        include_str!("../../../../../crates/vibex-settings-ui/src/sections_general.rs");
-    assert!(workbench_ui.contains("SidebarHierarchyMode::Compact"));
-    assert!(workbench_ui.contains("SidebarHierarchyMode::Detailed"));
-    assert!(workbench_ui.contains("SettingsCommand::SetSidebarHierarchy(mode)"));
-    assert!(workbench_ui.contains(r#"locale.tr("Session view", "会话视图", "會話視圖")"#));
-    assert!(workbench_ui.contains(r#"locale.tr("Workspace view", "工作区视图", "工作區視圖")"#));
+    let layout_ui = include_str!("../../../../../crates/vibex-settings-ui/src/sections_layout.rs");
+    assert!(layout_ui.contains("SidebarHierarchyMode::Compact"));
+    assert!(layout_ui.contains("SidebarHierarchyMode::Detailed"));
+    assert!(layout_ui.contains("SettingsCommand::SetSidebarHierarchy(mode)"));
+    assert!(layout_ui.contains(r#"locale.tr("Session view", "会话视图", "會話視圖")"#));
+    assert!(layout_ui.contains(r#"locale.tr("Workspace view", "工作区视图", "工作區視圖")"#));
 }
 
 #[test]

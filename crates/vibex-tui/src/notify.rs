@@ -1305,7 +1305,10 @@ fn notification_kind(payload: &TimelinePayload) -> Option<NotificationKind> {
             status: vibex_core::UiSurfaceStatus::Waiting,
             ..
         }) => Some(NotificationKind::NeedsInput),
-        TimelinePayload::AgentMessage(message) if message.is_final => {
+        TimelinePayload::AgentMessage(message)
+            if message.is_final
+                && vibex_core::sanitize_bot_preview_text(&message.text).is_some() =>
+        {
             Some(NotificationKind::Completed)
         }
         _ => None,
@@ -1481,7 +1484,8 @@ impl App {
                 session_title: None,
             };
         };
-        let session_title = session.title.trim();
+        let resolved_title = self.session_row_title(session);
+        let session_title = resolved_title.trim();
         NotificationMessage {
             agent: Some(self.session_agent_label(session)),
             sentence: sentence.to_string(),
@@ -2288,6 +2292,30 @@ mod tests {
                 request_id: vibex_core::RequestId::new(),
             }),
             NotificationKind::NeedsInput
+        );
+    }
+
+    #[test]
+    fn quiet_and_internal_envelope_agent_messages_do_not_notify() {
+        let quiet = TimelinePayload::AgentMessage(vibex_core::AgentMessagePayload {
+            text: "[[QUIET]]".to_string(),
+            is_final: true,
+        });
+        assert_eq!(notification_kind(&quiet), None);
+
+        let envelope = TimelinePayload::AgentMessage(vibex_core::AgentMessagePayload {
+            text: "[From Routine: Nightly · routine · authority=owner_routine]\ncheck".to_string(),
+            is_final: true,
+        });
+        assert_eq!(notification_kind(&envelope), None);
+
+        let normal = TimelinePayload::AgentMessage(vibex_core::AgentMessagePayload {
+            text: "Done! [[NEXT]] All checks pass.".to_string(),
+            is_final: true,
+        });
+        assert_eq!(
+            notification_kind(&normal),
+            Some(NotificationKind::Completed)
         );
     }
 

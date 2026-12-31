@@ -1143,6 +1143,8 @@ pub struct SessionHost {
     /// Optional Android virtual-screen active control banner state & actions.
     #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
     pub phone_control: Option<PhoneControlBannerHost>,
+    /// Optional contextual banner and sidebar attention dot for missing OS notification / live update permissions.
+    pub notification_setup: Option<NotificationSetupBannerHost>,
     /// Optional hold-to-talk voice input host state & actions.
     pub voice: Option<VoiceComposerHost>,
     /// Persistent Vibex Bot host bindings (sidebar list, chat banner, activity, and Needs you inbox).
@@ -1153,6 +1155,24 @@ pub struct SessionHost {
     pub management: crate::screens::management::ManagementHost,
     /// Native mobile Usage Statistics host bindings.
     pub usage: crate::screens::usage::UsageHost,
+    /// Native mobile Workflows host bindings.
+    pub workflow: crate::screens::workflow::WorkflowHost,
+}
+
+/// Contextual session banner & sidebar settings badge for missing OS
+/// notification, Fluid Cloud / Live Updates, or background sync permissions.
+#[derive(Clone)]
+pub struct NotificationSetupBannerHost {
+    /// Whether the single-line contextual banner is currently visible.
+    pub banner_visible: Signal<bool>,
+    /// True when base OS notifications themselves are blocked (vs only Fluid Cloud / background sync).
+    pub missing_base_notifications: Signal<bool>,
+    /// True when the device supports Android 16+ promoted Live Updates / Fluid Cloud capsules.
+    pub supports_promoted: Signal<bool>,
+    /// Whether the sidebar Settings gear button shows a subtle amber attention dot.
+    pub settings_badge: Signal<bool>,
+    pub on_open_setup: Action,
+    pub on_dismiss_banner: Action,
 }
 
 /// Active Android virtual-screen banner controls rendered below the session top bar.
@@ -1687,6 +1707,11 @@ fn surfaces(host: SessionHost) -> impl IntoElement {
                 (host.usage.on_close)();
                 pager.return_from_aux_page();
                 true
+            } else if host.workflow.open.get_untracked() {
+                dismiss_keyboard();
+                (host.workflow.on_close)();
+                pager.return_from_aux_page();
+                true
             } else if creating.get_untracked() {
                 // Backing out of a session being written puts its Agent settings
                 // sheet away first, then returns to the open session.
@@ -1714,29 +1739,33 @@ fn surfaces(host: SessionHost) -> impl IntoElement {
     let forge_open = host.forge.open;
     let management_open = host.management.open;
     let usage_open = host.usage.open;
+    let workflow_open = host.workflow.open;
     let bot_room_active = host.bot.room.active_room;
     effect(move || {
         if creating.get()
             || forge_open.get()
             || management_open.get()
             || usage_open.get()
+            || workflow_open.get()
             || bot_room_active.with(Option::is_some)
         {
             pager.focus_conversation();
         }
     });
-    // Bot chats and full-screen auxiliary pages (Repo Hub, Config Center, Usage) have no
+    // Bot chats and full-screen auxiliary pages (Repo Hub, Config Center, Usage, Workflows) have no
     // right-side Workbench pane; disabling it in the pager blocks both left-swipe and
     // programmatic opens while active.
     let bot_banner = host.bot.chat.banner;
     let forge_open_for_pager = host.forge.open;
     let management_open_for_pager = host.management.open;
     let usage_open_for_pager = host.usage.open;
+    let workflow_open_for_pager = host.workflow.open;
     effect(move || {
         let bot_active = !creating.get() && bot_banner.with(Option::is_some);
         let overlay_active = forge_open_for_pager.get()
             || management_open_for_pager.get()
-            || usage_open_for_pager.get();
+            || usage_open_for_pager.get()
+            || workflow_open_for_pager.get();
         pager.set_workbench_enabled(!bot_active && !overlay_active);
     });
     let active = host.active;
@@ -1753,6 +1782,7 @@ fn surfaces(host: SessionHost) -> impl IntoElement {
             && !forge_open.get()
             && !management_open.get()
             && !usage_open.get()
+            && !workflow_open.get()
             && is_terminal;
         session_terminal_visible.set(open);
         if !open {
@@ -1786,6 +1816,7 @@ fn surfaces(host: SessionHost) -> impl IntoElement {
         let on_close_forge = host.forge.on_close.clone();
         let on_close_management = host.management.on_close.clone();
         let on_close_usage = host.usage.on_close.clone();
+        let on_close_workflow = host.workflow.on_close.clone();
         on_key_with("mod+n", KeyOptions::default(), move |_| {
             dismiss_keyboard();
             if forge_open.get_untracked() {
@@ -1796,6 +1827,9 @@ fn surfaces(host: SessionHost) -> impl IntoElement {
             }
             if usage_open.get_untracked() {
                 on_close_usage();
+            }
+            if workflow_open.get_untracked() {
+                on_close_workflow();
             }
             on_new_session();
             pager.focus_conversation();
@@ -2180,8 +2214,18 @@ fn shell(
     };
     #[cfg(not(all(feature = "phone-control", not(target_os = "ios"))))]
     let phone_control_above = computed(|| false);
+    let notification_banner_above = {
+        let notif_visible = host.notification_setup.as_ref().map(|n| n.banner_visible);
+        computed(move || {
+            !connection_banner_visible.get()
+                && !phone_control_above.get()
+                && notif_visible.is_some_and(|v| v.get())
+        })
+    };
+    let alert_banner_above =
+        computed(move || phone_control_above.get() || notification_banner_above.get());
     let strip_above_bot_banner =
-        computed(move || sibling_strip_above.get() || phone_control_above.get());
+        computed(move || sibling_strip_above.get() || alert_banner_above.get());
     let bot_chat_host = host.bot.chat.clone();
     let bot_banner_signal = bot_chat_host.banner;
     let bot_chat_active =
@@ -2266,12 +2310,25 @@ fn shell(
             pager.return_from_aux_page();
         });
     }
+    let mut workflow_host = host.workflow.clone();
+    let workflow_open = workflow_host.open;
+    {
+        let raw_close = workflow_host.on_close.clone();
+        workflow_host.on_close = Rc::new(move || {
+            raw_close();
+            pager.return_from_aux_page();
+        });
+    }
     let bot_room_host = host.bot.room.clone();
     let bot_room_active_sig = bot_room_host.active_room;
     let bot_room_open =
         computed(move || !creating.get() && bot_room_active_sig.with(Option::is_some));
     let aux_page_open = computed(move || {
-        repo_hub_open.get() || management_open.get() || usage_open.get() || bot_room_open.get()
+        repo_hub_open.get()
+            || management_open.get()
+            || usage_open.get()
+            || workflow_open.get()
+            || bot_room_open.get()
     });
     let on_open_sessions_from_room: Action = Rc::new(move || {
         pager.toggle_sessions();
@@ -2352,6 +2409,20 @@ fn shell(
                 !repo_hub_open.get()
                     && !management_open.get()
                     && !usage_open.get()
+                    && workflow_open.get()
+            },
+            move || {
+                crate::motion::bind_subpage_enter(view().flex_1().min_h(px(0.0))).child(
+                    crate::screens::workflow::workflow_page(workflow_host.clone()),
+                )
+            },
+        ))
+        .child(when(
+            move || {
+                !repo_hub_open.get()
+                    && !management_open.get()
+                    && !usage_open.get()
+                    && !workflow_open.get()
                     && bot_room_open.get()
             },
             move || {
@@ -2425,6 +2496,12 @@ fn shell(
                 host.phone_control.clone(),
                 phone_control_above,
                 sibling_strip_above,
+            ));
+            let column = column.child(notification_setup_banner(
+                host.notification_setup.clone(),
+                notification_banner_above,
+                sibling_strip_above,
+                bot_chat_active,
             ));
             let column = column.child(when(
                 move || bot_notices_visible.get(),
@@ -2511,7 +2588,7 @@ fn shell(
                                         pager,
                                         tab,
                                         smart_card_sheet_model,
-                                        phone_control_above,
+                                        alert_banner_above,
                                         connection_banner_visible,
                                     )
                                 }
@@ -3450,6 +3527,115 @@ fn connection_banner(
                         .disabled(move || connection.get() == ConnectionState::Connecting),
                 ),
         )
+}
+
+fn notification_setup_banner(
+    host: Option<NotificationSetupBannerHost>,
+    visible: Memo<bool>,
+    strip_above: Memo<bool>,
+    bot_chat_active: Memo<bool>,
+) -> AnyElement {
+    let Some(notif) = host else {
+        return view().into_element();
+    };
+    let missing_base = notif.missing_base_notifications;
+    let supports_promoted = notif.supports_promoted;
+    let on_open_setup = notif.on_open_setup;
+    let on_dismiss = notif.on_dismiss_banner;
+    when(
+        move || visible.get(),
+        move || {
+            let on_open = on_open_setup.clone();
+            let on_close = on_dismiss.clone();
+            view()
+                .test_id("notification-setup-banner")
+                .z_index(2)
+                .w_full()
+                .flex_shrink_0()
+                .pt(move || {
+                    if strip_above.get() {
+                        px(0.0)
+                    } else {
+                        px(top_bar_inset_for(bot_chat_active.get()))
+                    }
+                })
+                .px(px(theme::SPACING_MD))
+                .pb(px(theme::SPACING_XS))
+                .child(
+                    view()
+                        .w_full()
+                        .min_h(px(theme::ROUND_CONTROL))
+                        .pl(px(surface::ROW_INSET))
+                        .pr(px(theme::SPACING_XS))
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .rounded(px(theme::RADIUS_BUTTON))
+                        .bg(theme::fill)
+                        .child(surface::status_dot(theme::accent_yellow))
+                        .child(
+                            text(move || {
+                                if missing_base.get() {
+                                    copy::text(
+                                        "Notifications are blocked — background approvals will not alert",
+                                        "系统通知未授权，后台将收不到审批与完成提醒",
+                                        "系統通知未授權，背景將收不到核准與完成提醒",
+                                    )
+                                } else if supports_promoted.get() {
+                                    copy::text(
+                                        "Enable Fluid Cloud & background sync to track live progress",
+                                        "开启流体云与后台同步，息屏也能实时看 Agent 进度",
+                                        "開啟流體雲與背景同步，息屏也能即時看 Agent 進度",
+                                    )
+                                } else {
+                                    copy::text(
+                                        "Allow background sync so lock screen live status stays updated",
+                                        "开启后台实时同步，避免息屏后锁屏卡片滞后",
+                                        "開啟背景即時同步，避免息屏後鎖定畫面卡片延遲",
+                                    )
+                                }
+                            })
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .text_size(px(theme::font_caption()))
+                            .text_color(theme::text_secondary),
+                        )
+                        .child(
+                            action::link(
+                                move || {
+                                    if missing_base.get() {
+                                        copy::text("Enable", "去开启", "去開啟")
+                                    } else {
+                                        copy::text("Setup", "去配置", "去設定")
+                                    }
+                                },
+                                move || on_open(),
+                            )
+                            .test_id("notification-setup-banner-action"),
+                        )
+                        .child(
+                            button()
+                                .test_id("notification-setup-banner-dismiss")
+                                .size(px(28.0))
+                                .flex_shrink_0()
+                                .rounded_full()
+                                .items_center()
+                                .justify_center()
+                                .hit_slop(px(6.0))
+                                .active(|style| style.opacity(0.6))
+                                .accessibility_label(copy::text("Dismiss", "关闭提示", "關閉提示"))
+                                .on_press(move || on_close())
+                                .child(
+                                    svg(icon!("x"))
+                                        .size(px(13.0))
+                                        .text_color(theme::text_muted),
+                                ),
+                        ),
+                )
+        },
+    )
+    .into_element()
 }
 
 #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
@@ -9129,6 +9315,7 @@ fn composer(
         let forge_sig = host.forge.open;
         let management_sig = host.management.open;
         let usage_sig = host.usage.open;
+        let workflow_sig = host.workflow.open;
         let bot_room_sig = host.bot.room.active_room;
         let session_term_sig = host.session_terminal.visible;
         on_key_with(
@@ -9144,6 +9331,7 @@ fn composer(
                     && !forge_sig.get_untracked()
                     && !management_sig.get_untracked()
                     && !usage_sig.get_untracked()
+                    && !workflow_sig.get_untracked()
                     && bot_room_sig.with_untracked(Option::is_none)
                     && !session_term_sig.get_untracked()
                 {
@@ -13528,6 +13716,7 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
     };
     let on_switch_runtime = host.on_switch_runtime.clone();
     let on_open_settings = host.on_open_settings.clone();
+    let settings_attention_badge = host.notification_setup.as_ref().map(|n| n.settings_badge);
     let connection = host.connection;
     let rows = computed({
         let rows = host.sidebar.rows.clone();
@@ -13685,6 +13874,8 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
             let close_management = host.management.on_close.clone();
             let usage_open = host.usage.open;
             let close_usage = host.usage.on_close.clone();
+            let workflow_open = host.workflow.open;
+            let close_workflow = host.workflow.on_close.clone();
             let close_room = host.bot.room.on_close.clone();
             Rc::new(move |row| {
                 // Opening a session puts away any active auxiliary surface.
@@ -13699,6 +13890,9 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                 }
                 if usage_open.get_untracked() {
                     close_usage();
+                }
+                if workflow_open.get_untracked() {
+                    close_workflow();
                 }
                 close_room();
                 select(&row.id)
@@ -13842,19 +14036,32 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                         let usage_open = host.usage.open;
                         let on_open_usage = host.usage.on_open.clone();
                         let on_close_usage = host.usage.on_close.clone();
+                        let workflows_enabled = host.workflow.feature_enabled;
+                        let workflow_open = host.workflow.open;
+                        let workflow_attention = host.workflow.attention_count;
+                        let on_open_workflow = host.workflow.on_open.clone();
+                        let on_close_workflow = host.workflow.on_close.clone();
                         move || {
                             let stop_creating_mgmt = stop_creating.clone();
                             let stop_creating_usage = stop_creating.clone();
                             let stop_creating_forge = stop_creating.clone();
+                            let stop_creating_workflow = stop_creating.clone();
                             let on_open_management = on_open_management.clone();
                             let on_close_repo_hub_for_mgmt = on_close_repo_hub.clone();
                             let on_close_usage_for_mgmt = on_close_usage.clone();
+                            let on_close_workflow_for_mgmt = on_close_workflow.clone();
                             let on_open_usage = on_open_usage.clone();
                             let on_close_repo_hub_for_usage = on_close_repo_hub.clone();
                             let on_close_management_for_usage = on_close_management.clone();
+                            let on_close_workflow_for_usage = on_close_workflow.clone();
                             let on_open_repo_hub = on_open_repo_hub.clone();
                             let on_close_management_for_forge = on_close_management.clone();
                             let on_close_usage_for_forge = on_close_usage.clone();
+                            let on_close_workflow_for_forge = on_close_workflow.clone();
+                            let on_open_workflow = on_open_workflow.clone();
+                            let on_close_repo_hub_for_wf = on_close_repo_hub.clone();
+                            let on_close_management_for_wf = on_close_management.clone();
+                            let on_close_usage_for_wf = on_close_usage.clone();
                             view()
                                 .flex_row()
                                 .items_center()
@@ -13864,7 +14071,7 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                                         .relative()
                                         .child(
                                             surface::round_button(
-                                                icon!("sliders-horizontal"),
+                                                icon!("extensions"),
                                                 copy::text("Config Center", "配置中心", "配置中心"),
                                                 move || {
                                                     dismiss_keyboard();
@@ -13876,6 +14083,9 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                                                     }
                                                     if usage_open.get_untracked() {
                                                         on_close_usage_for_mgmt();
+                                                    }
+                                                    if workflow_open.get_untracked() {
+                                                        on_close_workflow_for_mgmt();
                                                     }
                                                     on_open_management();
                                                     pager.focus_conversation();
@@ -13900,6 +14110,59 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                                         )),
                                 )
                                 .child(when(
+                                    move || workflows_enabled.get(),
+                                    move || {
+                                        let on_open_workflow = on_open_workflow.clone();
+                                        let stop_creating_workflow = stop_creating_workflow.clone();
+                                        let on_close_repo_hub_for_wf =
+                                            on_close_repo_hub_for_wf.clone();
+                                        let on_close_management_for_wf =
+                                            on_close_management_for_wf.clone();
+                                        let on_close_usage_for_wf = on_close_usage_for_wf.clone();
+                                        view()
+                                            .relative()
+                                            .child(
+                                                surface::round_button(
+                                                    icon!("workflow"),
+                                                    copy::text("Workflows", "工作流", "工作流"),
+                                                    move || {
+                                                        dismiss_keyboard();
+                                                        if creating.get_untracked() {
+                                                            stop_creating_workflow();
+                                                        }
+                                                        if forge_open.get_untracked() {
+                                                            on_close_repo_hub_for_wf();
+                                                        }
+                                                        if management_open.get_untracked() {
+                                                            on_close_management_for_wf();
+                                                        }
+                                                        if usage_open.get_untracked() {
+                                                            on_close_usage_for_wf();
+                                                        }
+                                                        on_open_workflow();
+                                                        pager.focus_conversation();
+                                                    },
+                                                )
+                                                .test_id("sessions-header-workflows"),
+                                            )
+                                            .child(when(
+                                                move || workflow_attention.get() > 0,
+                                                move || {
+                                                    view()
+                                                        .absolute()
+                                                        .top(px(2.0))
+                                                        .right(px(2.0))
+                                                        .size(px(8.0))
+                                                        .rounded_full()
+                                                        .border_1()
+                                                        .border_color(theme::background)
+                                                        .bg(theme::accent_yellow)
+                                                        .test_id("sessions-header-workflows-dot")
+                                                },
+                                            ))
+                                    },
+                                ))
+                                .child(when(
                                     move || repo_hub_enabled.get(),
                                     move || {
                                         let on_open_repo_hub = on_open_repo_hub.clone();
@@ -13908,6 +14171,8 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                                             on_close_management_for_forge.clone();
                                         let on_close_usage_for_forge =
                                             on_close_usage_for_forge.clone();
+                                        let on_close_workflow_for_forge =
+                                            on_close_workflow_for_forge.clone();
                                         view()
                                             .relative()
                                             .child(
@@ -13924,6 +14189,9 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                                                         }
                                                         if usage_open.get_untracked() {
                                                             on_close_usage_for_forge();
+                                                        }
+                                                        if workflow_open.get_untracked() {
+                                                            on_close_workflow_for_forge();
                                                         }
                                                         on_open_repo_hub();
                                                         pager.focus_conversation();
@@ -13955,7 +14223,7 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                                 ))
                                 .child(
                                     surface::round_button(
-                                        icon!("chart-column"),
+                                        icon!("speedometer"),
                                         copy::text("Usage Statistics", "用量统计", "用量統計"),
                                         move || {
                                             dismiss_keyboard();
@@ -13967,6 +14235,9 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                                             }
                                             if management_open.get_untracked() {
                                                 on_close_management_for_usage();
+                                            }
+                                            if workflow_open.get_untracked() {
+                                                on_close_workflow_for_usage();
                                             }
                                             on_open_usage();
                                             pager.focus_conversation();
@@ -14049,6 +14320,8 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                     let close_management = host.management.on_close.clone();
                     let usage_open = host.usage.open;
                     let close_usage = host.usage.on_close.clone();
+                    let workflow_open = host.workflow.open;
+                    let close_workflow = host.workflow.on_close.clone();
                     let projects_collapsed_sig = host.bot.projects_collapsed;
                     let sidebar_bots_for_create = host.bot.sidebar_bots;
                     let bot_feature_enabled = host.bot.feature_enabled;
@@ -14070,6 +14343,9 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                             }
                             if usage_open.get_untracked() {
                                 close_usage();
+                            }
+                            if workflow_open.get_untracked() {
+                                close_workflow();
                             }
                             let in_full_bot_mode = projects_collapsed_sig.get_untracked()
                                 && (sidebar_bots_for_create
@@ -14124,6 +14400,8 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
             let close_management_bot = host.management.on_close.clone();
             let usage_open_bot = host.usage.open;
             let close_usage_bot = host.usage.on_close.clone();
+            let workflow_open_bot = host.workflow.open;
+            let close_workflow_bot = host.workflow.on_close.clone();
             let close_aux_pages = Rc::new(move || {
                 if forge_open_bot.get_untracked() {
                     close_forge_bot();
@@ -14133,6 +14411,9 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                 }
                 if usage_open_bot.get_untracked() {
                     close_usage_bot();
+                }
+                if workflow_open_bot.get_untracked() {
+                    close_workflow_bot();
                 }
             });
             let select_and_close: Rc<dyn Fn(&str)> = {
@@ -15556,9 +15837,12 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                         // known, directly to the left of Settings.
                         .child(update::drawer_button())
                         // The way into settings, as the round block the
-                        // page's own controls wear: the icon alone.
+                        // page's own controls wear: the icon alone, with an
+                        // optional amber attention dot when OS notifications
+                        // are blocked.
                         .child(
                             button()
+                                .relative()
                                 .size(px(theme::TOUCH_TARGET))
                                 .flex_shrink_0()
                                 .rounded_full()
@@ -15575,7 +15859,20 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                                     svg(icon!("settings"))
                                         .size(px(theme::ICON_MD))
                                         .text_color(theme::text_secondary),
-                                ),
+                                )
+                                .child(when(
+                                    move || settings_attention_badge.is_some_and(|b| b.get()),
+                                    move || {
+                                        view()
+                                            .test_id("sidebar-settings-attention-dot")
+                                            .absolute()
+                                            .top(px(7.0))
+                                            .right(px(7.0))
+                                            .size(px(8.0))
+                                            .rounded_full()
+                                            .bg(theme::accent_yellow)
+                                    },
+                                )),
                         )
                 }
             }),

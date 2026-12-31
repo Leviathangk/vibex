@@ -29,6 +29,10 @@ pub(in crate::app) struct FoundationSettings {
     pub(in crate::app) local_clients_status: LocalClientsSettingsState,
     /// The read or the write of that listener in flight.
     pub(in crate::app) local_clients_task: Option<Task<()>>,
+    /// Global Model Gateway `User-Agent` mode loaded for the General page.
+    pub(in crate::app) gateway_user_agent_mode: Option<vibex_core::GatewayUserAgentMode>,
+    /// In-flight read or update of the Model Gateway `User-Agent` mode.
+    pub(in crate::app) gateway_user_agent_task: Option<Task<()>>,
     /// The Compute workers page: workers, jobs, receipts, and its tasks.
     pub(in crate::app) compute_workers: app_compute_workers::ComputeWorkersHost,
     /// The Phone control page: paired phones, live presence, and allowlist tasks.
@@ -231,6 +235,8 @@ impl FoundationSettings {
             storage_usage_task: None,
             local_clients_status: LocalClientsSettingsState::Unloaded,
             local_clients_task: None,
+            gateway_user_agent_mode: None,
+            gateway_user_agent_task: None,
             compute_workers: Default::default(),
             phone_devices: Default::default(),
             storage_cleanup_task: None,
@@ -308,6 +314,8 @@ impl FoundationSettings {
         self.compute_workers.reset();
         self.local_clients_status = LocalClientsSettingsState::Unloaded;
         self.local_clients_task = None;
+        self.gateway_user_agent_mode = None;
+        self.gateway_user_agent_task = None;
         self.storage_usage_state = SettingsStorageUsageState::Unloaded;
         self.storage_usage_task = None;
         self.browser_profile_sources = SettingsBrowserProfileSources::Unloaded;
@@ -319,7 +327,10 @@ impl FoundationSettings {
             SettingsSection::Archived => self.request_archived_sessions_load(cx),
             SettingsSection::HelperAi => self.request_helper_ai_catalog_load(cx),
             SettingsSection::ComputeWorkers => self.refresh_compute_workers(cx),
-            SettingsSection::General => self.request_local_clients_refresh(cx),
+            SettingsSection::General => {
+                self.request_local_clients_refresh(cx);
+                self.request_gateway_user_agent_refresh(cx);
+            }
             SettingsSection::Data => self.request_storage_usage_probe(cx),
             SettingsSection::Phone => self.refresh_phone_devices(cx),
             _ => {}
@@ -374,6 +385,7 @@ impl FoundationSettings {
         }
         if section == SettingsSection::General {
             self.request_local_clients_refresh(cx);
+            self.request_gateway_user_agent_refresh(cx);
         }
         if section == SettingsSection::Connections {
             self.reload_connections_profiles();
@@ -481,6 +493,100 @@ impl FoundationSettings {
         cx.defer(move |cx| {
             settings.update(cx, |settings, cx| settings.read_local_clients(cx));
         });
+    }
+
+    pub(in crate::app) fn request_gateway_user_agent_refresh(&mut self, cx: &mut Context<Self>) {
+        let settings = cx.entity();
+        cx.defer(move |cx| {
+            settings.update(cx, |settings, cx| settings.read_gateway_user_agent_mode(cx));
+        });
+    }
+
+    pub(in crate::app) fn read_gateway_user_agent_mode(&mut self, cx: &mut Context<Self>) {
+        let Some(backend) = self.helper_ai_backend(cx) else {
+            self.gateway_user_agent_mode = None;
+            cx.notify();
+            return;
+        };
+        let management = backend.management().clone();
+        let runner =
+            gpui_tokio::Tokio::spawn(cx, async move { management.model_gateway_snapshot().await });
+        self.gateway_user_agent_task = Some(cx.spawn(async move |entity, cx| {
+            let outcome = runner.await;
+            let _ = entity.update(cx, |this, cx| {
+                this.gateway_user_agent_task = None;
+                if let Ok(Ok(snapshot)) = outcome {
+                    this.gateway_user_agent_mode = Some(snapshot.settings.policy.user_agent_mode);
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    pub(in crate::app) fn set_gateway_user_agent_mode(
+        &mut self,
+        mode: vibex_core::GatewayUserAgentMode,
+        cx: &mut Context<Self>,
+    ) {
+        if self.gateway_user_agent_task.is_some() {
+            return;
+        }
+        let Some(backend) = self.helper_ai_backend(cx) else {
+            return;
+        };
+        let previous = self.gateway_user_agent_mode;
+        self.gateway_user_agent_mode = Some(mode);
+        let management = backend.management().clone();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            let snapshot = management.model_gateway_snapshot().await?;
+            let settings = &snapshot.settings;
+            let request = vibex_core::GatewaySettingsUpdateRequest {
+                display_name: settings.display_name.clone(),
+                token_limit: settings.policy.token_limit,
+                account_limits: settings.policy.account_limits.clone(),
+                translate: settings.policy.translate,
+                user_agent_mode: Some(mode),
+                account_updates: Vec::new(),
+                error_rate_warn_percent: settings.policy.error_rate_warn_percent,
+                latency_warn_ms: settings.policy.latency_warn_ms,
+                default_connect_timeout_ms: settings.policy.default_connect_timeout_ms,
+                default_request_timeout_ms: settings.policy.default_request_timeout_ms,
+                default_stream_idle_timeout_ms: settings.policy.default_stream_idle_timeout_ms,
+                cooldown_overrides_ms: settings.policy.cooldown_overrides_ms.clone(),
+                expected_revision: settings.revision,
+            };
+            management
+                .update_model_gateway_settings(vibex_backend::MutationRequest::new(request))
+                .await
+        });
+        self.gateway_user_agent_task = Some(cx.spawn(async move |entity, cx| {
+            let outcome = match runner.await {
+                Ok(Ok(snapshot)) => Ok(snapshot),
+                Ok(Err(error)) => Err(error.to_string()),
+                Err(error) => Err(error.to_string()),
+            };
+            let _ = entity.update(cx, |this, cx| {
+                this.gateway_user_agent_task = None;
+                match outcome {
+                    Ok(snapshot) => {
+                        this.gateway_user_agent_mode =
+                            Some(snapshot.settings.policy.user_agent_mode);
+                    }
+                    Err(message) => {
+                        this.gateway_user_agent_mode = previous;
+                        <Self as crate::settings_nsh_host::SettingsHostAccess>::notify_hint(
+                            this,
+                            NotificationType::Error,
+                            message,
+                            None,
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
     }
 
     pub(in crate::app) fn request_helper_ai_catalog_load(&mut self, cx: &mut Context<Self>) {
@@ -2143,6 +2249,26 @@ impl FoundationSettings {
         cx.notify();
     }
 
+    pub(in crate::app) fn set_workflows_beta(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let _ = self.workbench.update(cx, |this, cx| {
+            this.ui_state.developer.workflows_beta = enabled;
+            if !enabled {
+                if this.ui_state.workbench.active_tab == "workflows" {
+                    this.ui_state.workbench.active_tab = "agent".to_string();
+                    this.sync_agent_streaming_surface_visibility();
+                }
+                this.workflow_running_count = 0;
+                this.workflow_refresh_in_flight = false;
+                this.workflow_flowchart_view
+                    .update(cx, |wf, cx| wf.deactivate(cx));
+            }
+            this.queue_ui_state();
+            this.publish_sidebar_invalidation();
+            cx.notify();
+        });
+        cx.notify();
+    }
+
     pub(in crate::app) fn set_im_channels_beta(&mut self, enabled: bool, cx: &mut Context<Self>) {
         let _ = self.workbench.update(cx, |this, cx| {
             this.ui_state.developer.im_channels_beta = enabled;
@@ -2322,7 +2448,7 @@ impl FoundationSettings {
             this.sidebar_overlay_open = false;
             this.preview_overlay_open = false;
             this.right_rail_overlay_open = false;
-            this.sidebar_hover_preview_open = false;
+            this.close_sidebar_hover_preview();
             this.code_preview_visible = false;
             this.code_files_surface_visible = false;
             this.code_git_surface_visible = false;
@@ -3844,10 +3970,16 @@ impl FoundationSettings {
             .find(|(project, _)| project.id == preview.session.project_id)
             .map(|(project, _)| project.name.clone())
             .unwrap_or_else(|| preview.session.workspace_root.clone());
-        let title = if preview.session.title.trim().is_empty() {
+        let resolved_title =
+            if vibex_core::is_bot_home_root_path(&preview.session.workspace_root, None) {
+                vibex_core::resolve_bot_session_display_title(&preview.session.title, "", true)
+            } else {
+                preview.session.title.clone()
+            };
+        let title = if resolved_title.trim().is_empty() {
             locale::text("Untitled session", "未命名会话", "未命名會話").to_string()
         } else {
-            preview.session.title.clone()
+            resolved_title
         };
         let archived_time = relative_time_label(
             preview
@@ -4255,13 +4387,13 @@ impl FoundationSettings {
             .workbench
             .read_with(cx, |wb, cx| {
                 let appearance = wb.ui_state.appearance.clone();
+                let layout_snap = wb.build_layout_settings_snapshot();
                 let mut desktop_behavior = wb.ui_state.desktop_behavior.clone();
                 desktop_behavior.agent_updates = wb.effective_agent_update_settings();
                 let network_proxy = wb.effective_network_proxy();
                 let workbench_state = wb.ui_state.workbench.clone();
                 let sidebar_hierarchy = wb.ui_state.sidebar.hierarchy_mode;
-                let sidebar_top_nav_customized =
-                    !SidebarTopNavItem::is_default_order(&wb.ui_state.sidebar.top_nav_order);
+                let sidebar_top_nav_customized = !wb.ui_state.sidebar.is_top_nav_default();
                 let repo_hub_sidebar_disabled = wb.ui_state.sidebar.repo_hub_sidebar_disabled;
                 let bot_workspace_enabled = wb.ui_state.bot_sidebar.enabled;
                 let show_bot_created_worktrees =
@@ -4382,7 +4514,7 @@ impl FoundationSettings {
                     wb.ui_state.whats_new.show_after_update,
                 );
                 (
-                    appearance,
+                    (appearance, layout_snap),
                     desktop_behavior,
                     network_proxy,
                     workbench_state,
@@ -4439,7 +4571,7 @@ impl FoundationSettings {
             .ok();
 
         let Some((
-            appearance,
+            (appearance, layout_snap),
             desktop_behavior,
             network_proxy,
             workbench_state,
@@ -4812,6 +4944,7 @@ impl FoundationSettings {
             scroll_to_target: self.scroll_to_target.clone(),
             now_ms: 0,
             appearance,
+            layout: layout_snap,
             desktop_behavior,
             network_proxy,
             workbench: workbench_state,
@@ -4851,6 +4984,9 @@ impl FoundationSettings {
             active_dark_swatch,
             theme_palette_cards: self.theme_palette_cards.clone(),
             proxy_testing: self.proxy_test_task.is_some(),
+            gateway_user_agent_mode: self.gateway_user_agent_mode.unwrap_or_default(),
+            gateway_user_agent_busy: self.gateway_user_agent_task.is_some(),
+            gateway_user_agent_available: has_backend,
             local_clients,
             phone_devices: Arc::new(self.phone_devices.snapshot()),
             compute_workers: Arc::new(self.compute_workers.snapshot()),
@@ -5128,6 +5264,9 @@ impl FoundationSettings {
             SettingsCommand::TestNetworkProxy => {
                 self.test_network_proxy(cx);
             }
+            SettingsCommand::SetGatewayUserAgentMode(mode) => {
+                self.set_gateway_user_agent_mode(mode, cx);
+            }
             SettingsCommand::SetNotificationsEnabled(enabled) => {
                 self.set_notifications_enabled(enabled, cx);
             }
@@ -5289,6 +5428,193 @@ impl FoundationSettings {
             SettingsCommand::SetTerminalOpacityPercent(percent) => {
                 let _ = self.workbench.update(cx, |wb, cx| {
                     wb.set_terminal_opacity_percent(percent, cx);
+                });
+                cx.notify();
+            }
+
+            // Layout
+            SettingsCommand::SetWorkspaceSurfaceStyle(style) => {
+                let _ = self.workbench.update(cx, |wb, cx| {
+                    if wb.ui_state.appearance.surface_style != style {
+                        wb.ui_state.appearance.surface_style = style;
+                        wb.appearance_reload_pending = true;
+                        wb.queue_ui_state();
+                        wb.publish_sidebar_invalidation();
+                        cx.notify();
+                    }
+                });
+                cx.notify();
+            }
+            SettingsCommand::SetSidebarLayoutStyle(style) => {
+                let _ = self.workbench.update(cx, |wb, cx| {
+                    if wb.ui_state.sidebar.layout_style != style {
+                        wb.ui_state.sidebar.layout_style = style;
+                        if !style.is_activity_rail() && wb.sidebar_auto_collapsed_for_stage {
+                            wb.sidebar_auto_collapsed_for_stage = false;
+                            wb.ui_state.workbench.sidebar_visible = true;
+                        }
+                        wb.queue_ui_state();
+                        wb.publish_sidebar_invalidation();
+                        cx.notify();
+                    }
+                });
+                cx.notify();
+            }
+            SettingsCommand::SetSidebarMultiInstanceLayout(layout) => {
+                let _ = self.workbench.update(cx, |wb, cx| {
+                    if wb.ui_state.sidebar.multi_instance_layout != layout {
+                        wb.ui_state.sidebar.multi_instance_layout = layout;
+                        wb.queue_ui_state();
+                        wb.publish_sidebar_invalidation();
+                        cx.notify();
+                    }
+                });
+                cx.notify();
+            }
+            SettingsCommand::MoveSidebarTopNavItem { item, move_up } => {
+                let _ = self.workbench.update(cx, |wb, cx| {
+                    wb.move_sidebar_top_nav_item_in_full_order(item, move_up, cx);
+                });
+                cx.notify();
+            }
+            SettingsCommand::SetSidebarTopNavItemVisible { item, visible } => {
+                let _ = self.workbench.update(cx, |wb, cx| {
+                    wb.set_sidebar_top_nav_item_hidden(item, !visible, cx);
+                });
+                cx.notify();
+            }
+            SettingsCommand::SetSidebarHoverPeekEnabled(enabled) => {
+                let _ = self.workbench.update(cx, |wb, cx| {
+                    if wb.ui_state.sidebar.hover_peek_enabled != enabled {
+                        wb.ui_state.sidebar.hover_peek_enabled = enabled;
+                        if !enabled {
+                            wb.close_sidebar_hover_preview();
+                        }
+                        wb.queue_ui_state();
+                        cx.notify();
+                    }
+                });
+                cx.notify();
+            }
+            SettingsCommand::SetSidebarAutoFollowSession(enabled) => {
+                let _ = self.workbench.update(cx, |wb, cx| {
+                    if wb.ui_state.sidebar.auto_follow_active_session != enabled {
+                        wb.ui_state.sidebar.auto_follow_active_session = enabled;
+                        wb.queue_ui_state();
+                        cx.notify();
+                    }
+                });
+                cx.notify();
+            }
+            SettingsCommand::SetSidebarShowActivityTime(enabled) => {
+                let _ = self.workbench.update(cx, |wb, cx| {
+                    if wb.ui_state.sidebar.show_session_activity_time != enabled {
+                        wb.ui_state.sidebar.show_session_activity_time = enabled;
+                        wb.queue_ui_state();
+                        wb.publish_sidebar_invalidation();
+                        cx.notify();
+                    }
+                });
+                cx.notify();
+            }
+            SettingsCommand::SetSidebarAutoCollapseOnStage(enabled) => {
+                let _ = self.workbench.update(cx, |wb, cx| {
+                    if wb.ui_state.sidebar.auto_collapse_on_stage_page != enabled {
+                        wb.ui_state.sidebar.auto_collapse_on_stage_page = enabled;
+                        if !enabled && wb.sidebar_auto_collapsed_for_stage {
+                            wb.sidebar_auto_collapsed_for_stage = false;
+                            wb.ui_state.workbench.sidebar_visible = true;
+                        }
+                        wb.queue_ui_state();
+                        cx.notify();
+                    }
+                });
+                cx.notify();
+            }
+            SettingsCommand::SetRightWorkbenchStyle(style) => {
+                let _ = self.workbench.update(cx, |wb, cx| {
+                    if wb.ui_state.right_rail.style != style {
+                        wb.ui_state.right_rail.style = style;
+                        if style.is_unified_panel() && wb.right_rail_panel_open() {
+                            let _ = wb.set_preview_visible_flag(true);
+                            wb.close_right_rail(cx);
+                        }
+                        wb.sync_unified_right_workbench_snapshot(cx);
+                        wb.queue_ui_state();
+                        cx.notify();
+                    }
+                });
+                cx.notify();
+            }
+            SettingsCommand::SetRightPanelSplitPolicy(policy) => {
+                let _ = self.workbench.update(cx, |wb, cx| {
+                    if wb.ui_state.right_rail.split_policy != policy {
+                        wb.ui_state.right_rail.split_policy = policy;
+                        if policy.is_single_column()
+                            && wb.preview_panel_open()
+                            && wb.right_rail_panel_open()
+                        {
+                            wb.close_right_rail(cx);
+                        }
+                        wb.queue_ui_state();
+                        cx.notify();
+                    }
+                });
+                cx.notify();
+            }
+            SettingsCommand::SetRightUnifiedPinFileTree(pinned) => {
+                let _ = self.workbench.update(cx, |wb, cx| {
+                    if wb.ui_state.right_rail.unified_pin_file_tree != pinned {
+                        wb.toggle_unified_pinned_file_tree(cx);
+                    }
+                });
+                cx.notify();
+            }
+            SettingsCommand::MoveRightWorkbenchTool { id, move_up } => {
+                let _ = self.workbench.update(cx, |wb, cx| {
+                    wb.move_right_workbench_tool(&id, move_up, cx);
+                });
+                cx.notify();
+            }
+            SettingsCommand::SetRightWorkbenchToolVisible { id, visible } => {
+                let _ = self.workbench.update(cx, |wb, cx| {
+                    wb.set_right_workbench_tool_visible(id, visible, cx);
+                });
+                cx.notify();
+            }
+            SettingsCommand::ResetRightWorkbenchTools => {
+                let _ = self.workbench.update(cx, |wb, cx| {
+                    wb.reset_right_workbench_tools(cx);
+                });
+                cx.notify();
+            }
+            SettingsCommand::SetBottomTerminalSpan(span) => {
+                let _ = self.workbench.update(cx, |wb, cx| {
+                    if wb.ui_state.workbench.bottom_terminal_span != span {
+                        wb.ui_state.workbench.bottom_terminal_span = span;
+                        wb.queue_ui_state();
+                        cx.notify();
+                    }
+                });
+                cx.notify();
+            }
+            SettingsCommand::SetTopbarShowHistoryButtons(show) => {
+                let _ = self.workbench.update(cx, |wb, cx| {
+                    if wb.ui_state.workbench.topbar_show_history_buttons != show {
+                        wb.ui_state.workbench.topbar_show_history_buttons = show;
+                        wb.queue_ui_state();
+                        cx.notify();
+                    }
+                });
+                cx.notify();
+            }
+            SettingsCommand::SetTopbarShowCapabilityPills(show) => {
+                let _ = self.workbench.update(cx, |wb, cx| {
+                    if wb.ui_state.workbench.topbar_show_capability_pills != show {
+                        wb.ui_state.workbench.topbar_show_capability_pills = show;
+                        wb.queue_ui_state();
+                        cx.notify();
+                    }
                 });
                 cx.notify();
             }
@@ -6256,6 +6582,9 @@ impl FoundationSettings {
             SettingsCommand::SetImChannelsBeta(enabled) => {
                 self.set_im_channels_beta(enabled, cx);
             }
+            SettingsCommand::SetWorkflowsBeta(enabled) => {
+                self.set_workflows_beta(enabled, cx);
+            }
 
             // About
             SettingsCommand::AboutTriggerUpdateAction => {
@@ -6800,12 +7129,14 @@ impl Render for VibexWorkbench {
         }
         if self.pending_sidebar_locate_selected {
             self.pending_sidebar_locate_selected = false;
-            let workbench = cx.weak_entity();
-            window.defer(cx, move |window, cx| {
-                let _ = workbench.update(cx, |this, cx| {
-                    this.locate_selected_session(window, cx);
+            if self.ui_state.sidebar.auto_follow_active_session {
+                let workbench = cx.weak_entity();
+                window.defer(cx, move |window, cx| {
+                    let _ = workbench.update(cx, |this, cx| {
+                        this.locate_selected_session(window, cx);
+                    });
                 });
-            });
+            }
         }
         if self.pending_sidebar_tab_scroll {
             self.pending_sidebar_tab_scroll = false;
@@ -6909,15 +7240,36 @@ impl Render for VibexWorkbench {
             self.close_sidebar_hover_preview();
         }
         self.last_visibility = visibility;
+        let unified_right_style = self.is_unified_right_panel_style();
+        self.sync_unified_right_workbench_snapshot(cx);
+        let unified_open = agent_open && unified_right_style && self.unified_right_panel_open();
         let preview_visible = agent_open
-            && (self.preview_fullscreen_active
-                || (visibility.preview_docked && self.preview_visible_flag())
-                || (!visibility.preview_docked && self.preview_overlay_open));
+            && if unified_right_style {
+                unified_open
+            } else {
+                self.preview_fullscreen_active
+                    || (visibility.preview_docked && self.preview_visible_flag())
+                    || (!visibility.preview_docked && self.preview_overlay_open)
+            };
         self.set_code_preview_visible(preview_visible, cx);
-        let right_rail_visible = !right_rail_suppressed && self.right_rail_panel_open();
+        let right_rail_visible =
+            !right_rail_suppressed && !unified_right_style && self.right_rail_panel_open();
+        let unified_pinned_files = unified_open && self.ui_state.right_rail.unified_pin_file_tree;
+        let unified_files_tab = unified_open
+            && self
+                .code_active_right_rail_tool_ids
+                .borrow()
+                .contains("files");
+        let unified_git_tab = unified_open
+            && self
+                .code_active_right_rail_tool_ids
+                .borrow()
+                .contains("git");
         self.set_code_workspace_surface_visibility(
-            right_rail_visible && self.right_rail_mode == RightRailMode::Files,
-            right_rail_visible && self.right_rail_mode == RightRailMode::Git,
+            unified_pinned_files
+                || unified_files_tab
+                || (right_rail_visible && self.right_rail_mode == RightRailMode::Files),
+            unified_git_tab || (right_rail_visible && self.right_rail_mode == RightRailMode::Git),
             cx,
         );
         self.set_code_side_chat_supported(
@@ -7095,12 +7447,21 @@ impl Render for VibexWorkbench {
         // translucent to whatever sits behind it. A `Contain` fit's letterbox
         // lands on that plate, which is the same color the veil is mixed from.
         let is_dark = cx.theme().is_dark();
+        let floating_sheets = self.is_floating_sheets_style();
         let wallpaper_layer = (!opaque_cover_active)
             .then(|| self.effective_wallpaper(is_dark))
             .flatten()
             .map(|(original_path, wp_state)| {
-                let render_path = if wp_state.file.is_some() && wp_state.blur_percent > 0 {
-                    self.resolve_blurred_wallpaper_path(wp_state.blur_percent, cx)
+                let effective_blur = if floating_sheets {
+                    appearance_background::effective_sidebar_blur_percent(
+                        &wp_state,
+                        self.ui_state.appearance.sidebar_frosted_glass,
+                    )
+                } else {
+                    wp_state.blur_percent
+                };
+                let render_path = if wp_state.file.is_some() && effective_blur > 0 {
+                    self.resolve_blurred_wallpaper_path(effective_blur, cx)
                         .unwrap_or(original_path)
                 } else {
                     original_path
@@ -7117,18 +7478,44 @@ impl Render for VibexWorkbench {
                 )
             })
             .flatten();
+        let has_wallpaper_layer = wallpaper_layer.is_some();
         let frosted_window_shell =
-            theme::sidebar_window_blur_active(&self.ui_state.appearance, wallpaper_layer.is_some())
+            theme::sidebar_window_blur_active(&self.ui_state.appearance, has_wallpaper_layer)
                 && !opaque_cover_active
                 && matches!(
                     self.runtime_status,
                     RuntimeStatus::Starting | RuntimeStatus::Ready
                 );
         let window_radii = gpui_component::window_corner_radii(window, cx);
+        let desk_backdrop_layer = (floating_sheets
+            && !opaque_cover_active
+            && (frosted_window_shell || has_wallpaper_layer)
+            && matches!(
+                self.runtime_status,
+                RuntimeStatus::Starting | RuntimeStatus::Ready
+            ))
+        .then(|| {
+            div()
+                .id("vibex-desk-backdrop")
+                .absolute()
+                .inset_0()
+                .rounded_tl(window_radii.top_left)
+                .rounded_tr(window_radii.top_right)
+                .rounded_bl(window_radii.bottom_left)
+                .rounded_br(window_radii.bottom_right)
+                .bg(theme::desk_surface(
+                    &self.ui_state.appearance,
+                    has_wallpaper_layer,
+                    is_dark,
+                ))
+                .into_any_element()
+        });
         let page_background = if frosted_window_shell {
             gpui::transparent_black()
-        } else if wallpaper_layer.is_some() || opaque_cover_active {
-            theme::page_plate(cx.theme().is_dark())
+        } else if has_wallpaper_layer || opaque_cover_active {
+            theme::page_plate(is_dark)
+        } else if floating_sheets {
+            theme::desk_surface(&self.ui_state.appearance, false, is_dark)
         } else {
             cx.theme().background
         };
@@ -7160,6 +7547,7 @@ impl Render for VibexWorkbench {
             .on_action(cx.listener(Self::on_zoom_editor_reset))
             .on_action(cx.listener(Self::on_send_selection_to_chat))
             .on_action(cx.listener(Self::on_rephrase_composer_draft))
+            .on_action(cx.listener(Self::on_save_or_open_composer_draft))
             .on_action(cx.listener(Self::on_navigate_back))
             .on_action(cx.listener(Self::on_close_session_pane))
             .on_action(cx.listener(Self::on_split_session_right))
@@ -7259,13 +7647,10 @@ impl Render for VibexWorkbench {
                     && !window.has_active_dialog(cx)
                     && !window.has_active_sheet(cx)
                     && !this.runtime_registry.runtimes.is_empty()
-                    && let Some(digit) = event
-                        .keystroke
-                        .key
-                        .as_bytes()
-                        .first()
-                        .filter(|_| event.keystroke.key.len() == 1)
-                        .and_then(|b| (b'1'..=b'9').contains(b).then_some((b - b'0') as usize))
+                    && let Some(digit) = match event.keystroke.key.as_bytes() {
+                        [b @ b'1'..=b'9'] => Some(usize::from(*b - b'0')),
+                        _ => None,
+                    }
                     && let Some(action) = this.runtime_shortcut_action(digit)
                 {
                     match action {
@@ -7459,6 +7844,7 @@ impl Render for VibexWorkbench {
                 self.ui_state.appearance.interface_font.weight as f32,
             ))
             .when_some(wallpaper_layer, |this, layer| this.child(layer))
+            .when_some(desk_backdrop_layer, |this, layer| this.child(layer))
             .when_some(ambient_effect_layer, |this, layer| this.child(layer))
             .when(!opaque_cover_active, |this| {
                 this.children(
@@ -7974,6 +8360,63 @@ impl VibexWorkbench {
         });
     }
 
+    pub(crate) fn onboarding_set_workspace_surface_style(
+        &mut self,
+        style: vibex_desktop_model::WorkspaceSurfaceStyle,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ui_state.appearance.surface_style != style {
+            self.ui_state.appearance.surface_style = style;
+            self.appearance_reload_pending = true;
+            self.queue_ui_state();
+            self.publish_sidebar_invalidation();
+            self.settings_view.update(cx, |settings, cx| {
+                settings.notify_settings_changed(cx);
+            });
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn onboarding_set_sidebar_layout_style(
+        &mut self,
+        style: vibex_desktop_model::SidebarLayoutStyle,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ui_state.sidebar.layout_style != style {
+            self.ui_state.sidebar.layout_style = style;
+            if !style.is_activity_rail() && self.sidebar_auto_collapsed_for_stage {
+                self.sidebar_auto_collapsed_for_stage = false;
+                self.ui_state.workbench.sidebar_visible = true;
+            }
+            self.queue_ui_state();
+            self.publish_sidebar_invalidation();
+            self.settings_view.update(cx, |settings, cx| {
+                settings.notify_settings_changed(cx);
+            });
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn onboarding_set_right_workbench_style(
+        &mut self,
+        style: vibex_desktop_model::RightWorkbenchStyle,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ui_state.right_rail.style != style {
+            self.ui_state.right_rail.style = style;
+            if style.is_unified_panel() && self.right_rail_panel_open() {
+                let _ = self.set_preview_visible_flag(true);
+                self.close_right_rail(cx);
+            }
+            self.sync_unified_right_workbench_snapshot(cx);
+            self.queue_ui_state();
+            self.settings_view.update(cx, |settings, cx| {
+                settings.notify_settings_changed(cx);
+            });
+            cx.notify();
+        }
+    }
+
     pub(crate) fn onboarding_set_bot_space_enabled(
         &mut self,
         enabled: bool,
@@ -8410,6 +8853,9 @@ pub(in crate::app) fn bind_action(
         "rephrase_composer_draft" | "vibex::RephraseComposerDraft" => {
             push!(RephraseComposerDraft, "vibex::RephraseComposerDraft")
         }
+        "save_or_open_composer_draft" | "vibex::SaveOrOpenComposerDraft" => {
+            push!(SaveOrOpenComposerDraft, "vibex::SaveOrOpenComposerDraft")
+        }
         "open_settings" | "vibex::OpenSettings" => push!(OpenSettings, "vibex::OpenSettings"),
         "open_runtime_manager" | "vibex::OpenRuntimeManager" => {
             push!(OpenRuntimeManager, "vibex::OpenRuntimeManager")
@@ -8491,6 +8937,7 @@ pub(in crate::app) fn action_name(action: &str) -> &'static str {
         "toggle_right_rail" => "vibex::ToggleRightRail",
         "toggle_composer_mode" => "vibex::ToggleComposerMode",
         "rephrase_composer_draft" => "vibex::RephraseComposerDraft",
+        "save_or_open_composer_draft" => "vibex::SaveOrOpenComposerDraft",
         "open_settings" => "vibex::OpenSettings",
         "open_runtime_manager" => "vibex::OpenRuntimeManager",
         "open_conversation_find" => "vibex::OpenConversationFind",

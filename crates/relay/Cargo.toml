@@ -1,6 +1,6 @@
 [package]
 name = "vibex-relay"
-version = "0.2.1"
+version = "0.2.2"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -23,3 +23,6 @@ rand_core = { workspace = true, features = ["getrandom"] }
 
 [target.'cfg(target_family = "wasm")'.dependencies]
 web-sys.workspace = true
+
+[lib]
+doctest = false

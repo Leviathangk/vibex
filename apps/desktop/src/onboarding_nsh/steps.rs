@@ -1,12 +1,13 @@
 //! Five interactive left-pane steps for the NSH Desktop Onboarding experience:
 //! 1. Welcome — Brand identity, interactive 2x2 capability pillars, language.
-//! 2. Appearance — Visual color-scheme cards, 36-theme palette studio, window
-//!    close behavior, and sidebar frosted glass.
+//! 2. Appearance & Layout — Visual color-scheme cards, 36-theme palette studio,
+//!    surface style schematics, and a unified grouped layout & window plate.
 //! 3. Agents — Detection, one-click managed installs with live progress bars,
 //!    searchable 60+ Agent catalog, and inline Network Proxy modal trigger.
-//! 4. Capabilities — Opt-in modern Vibex superpowers synced to live previews.
-//! 5. Launchpad — Project folder, CLI history import, starting surface, mobile
-//!    QR pairing toggle, and narrow-viewport setup summary.
+//! 4. Capabilities — Opt-in Vibex superpowers synced to live previews with a
+//!    restrained monochrome/primary visual hierarchy.
+//! 5. Launchpad — Project folder, CLI history import, full-width starting
+//!    surface selector, mobile QR pairing toggle, and compact setup chips.
 
 use std::sync::Arc;
 
@@ -18,7 +19,12 @@ use nsh_core::{
     overlay::{Align, Placement},
     prelude::*,
 };
-use vibex_desktop_model::{CloseBehavior, NetworkProxyMode, ThemeMode as ModelThemeMode};
+use vibex_bot_ui::avatar::{AvatarLiveClock, bot_avatar_live_passive};
+use vibex_core::{BotAvatarColor, BotExpressionState};
+use vibex_desktop_model::{
+    CloseBehavior, NetworkProxyMode, RightWorkbenchStyle, SidebarLayoutStyle,
+    ThemeMode as ModelThemeMode, WorkspaceSurfaceStyle,
+};
 use vibex_nsh_ui::{
     NshLocale, NshTheme, SegmentItem, ghost_btn, icon_btn, icons, mix_hsla, muted_pill,
     outline_action_btn, popover_enter_motion_spec, search_bar, segmented_control, status_pill,
@@ -28,8 +34,9 @@ use vibex_nsh_ui::{
 use super::{
     NshStageMetrics, OnboardingAgentRowSnapshot, OnboardingCapabilityId, OnboardingHistorySnapshot,
     OnboardingLaunchTarget, OnboardingNshBridge, OnboardingNshCommand, OnboardingNshSnapshot,
-    OnboardingNshStep, OnboardingThemeSwatch, OnboardingUiSignals, WelcomeShowcaseTab, showcases,
-    sw_color,
+    OnboardingNshStep, OnboardingThemeSwatch, OnboardingUiSignals, WelcomeShowcaseTab,
+    demo_bot_avatar, full_width_segmented, primary_border, primary_tint, primary_wash, scale_alpha,
+    showcases, sw_color,
 };
 use crate::onboarding::OnboardingAgentStatus;
 
@@ -53,7 +60,7 @@ fn render_step_heading(
             text(eyebrow)
                 .text_size(px(11.0))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme.theme_accent()),
+                .text_color(theme.primary),
         )
         .child(
             text(title)
@@ -78,25 +85,14 @@ fn render_step_heading(
 pub(crate) fn render_welcome_step(
     snap: &OnboardingNshSnapshot,
     metrics: NshStageMetrics,
+    avatar_clock: AvatarLiveClock,
     theme: NshTheme,
     bridge: Arc<OnboardingNshBridge>,
 ) -> AnyElement {
     let locale = snap.locale;
-    let accent = theme.theme_accent();
 
-    // Brand lockup mirroring desktop startup wordmark + version pill.
+    // Brand lockup mirroring desktop startup wordmark + quiet version tag.
     let scale = 28.0_f32 / 42.0_f32;
-    let mut version_text = text(format!("v{}", snap.version))
-        .text_size(px(10.5))
-        .font_weight(FontWeight::SEMIBOLD)
-        .tabular_nums()
-        .text_color(accent);
-    if let Some(code_font) = snap.appearance.code_font_shared() {
-        version_text = version_text.font_family(code_font);
-    } else {
-        version_text = version_text.font_family(SharedString::from("monospace"));
-    }
-
     let wordmark = view()
         .w_full()
         .flex_row()
@@ -126,16 +122,7 @@ pub(crate) fn render_welcome_step(
                         .text_color(theme.fg),
                 ),
         )
-        .child(
-            view()
-                .px(px(8.5))
-                .py(px(3.0))
-                .rounded_full()
-                .bg(theme.status_pill_bg(accent))
-                .border_1()
-                .border_color(with_alpha(accent, if theme.dark { 0.28 } else { 0.20 }))
-                .child(version_text),
-        );
+        .child(muted_pill(format!("v{}", snap.version), true, theme));
 
     let pillars: [(WelcomeShowcaseTab, ImageSrc, &str, &str); 4] = [
         (
@@ -156,14 +143,14 @@ pub(crate) fn render_welcome_step(
             WelcomeShowcaseTab::BotSpace,
             icons::bot(),
             locale.tr(
-                "Bot Space & Workflows",
-                "Bot 空间与工作流",
-                "Bot 空間與工作流",
+                "Vibex Bot Space",
+                "Vibex Bot 伙伴空间",
+                "Vibex Bot 夥伴空間",
             ),
             locale.tr(
-                "Autonomous Bots, DAG pipelines, Live Stage & Peer Link",
-                "Bot 团队、可视化流程图、实时舞台与 Bot 互联",
-                "Bot 團隊、視覺化流程圖、即時舞台與 Bot 互聯",
+                "3D AI companions with memory, coding workers & rooms",
+                "3D 专属 AI 伙伴、长期记忆、后台编码与群聊互联",
+                "3D 專屬 AI 夥伴、長期記憶、背景編碼與群聊互聯",
             ),
         ),
         (
@@ -210,26 +197,61 @@ pub(crate) fn render_welcome_step(
             let b_leave = bridge.clone();
 
             let card_bg = if active {
-                mix_hsla(
-                    theme.card_surface,
-                    accent,
-                    if theme.dark { 0.14 } else { 0.085 },
-                )
+                primary_tint(theme.card_surface, theme, 0.11, 0.055)
             } else {
                 theme.card_surface
             };
             let card_hover = if active { card_bg } else { theme.card_hover_bg };
             let card_border = if active {
-                with_alpha(accent, if theme.dark { 0.48 } else { 0.36 })
+                primary_border(theme, 0.46, 0.42)
             } else {
-                theme.card_border
+                with_alpha(theme.canvas_bg, 0.0)
             };
             let icon_bg = if active {
-                theme.status_pill_bg(accent)
+                primary_wash(theme, 0.16, 0.09)
             } else {
                 theme.tile_surface
             };
-            let icon_fg = if active { accent } else { theme.fg_secondary };
+            let icon_fg = if active {
+                theme.primary
+            } else {
+                theme.fg_secondary
+            };
+
+            let leading_visual: AnyElement = if tab == WelcomeShowcaseTab::BotSpace {
+                let bot = demo_bot_avatar("preset-orb", Some(BotAvatarColor::Coral));
+                view()
+                    .size(px(30.0))
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_center()
+                    .child(bot_avatar_live_passive(
+                        "onboarding-welcome-pillar-bot",
+                        &bot,
+                        BotExpressionState::Idle,
+                        30.0,
+                        theme.dark,
+                        false,
+                        avatar_clock,
+                    ))
+                    .into_element()
+            } else {
+                view()
+                    .size(px(28.0))
+                    .rounded(px(7.5))
+                    .flex_shrink_0()
+                    .bg(icon_bg)
+                    .border_1()
+                    .border_color(if active {
+                        primary_border(theme, 0.24, 0.18)
+                    } else {
+                        theme.tile_border
+                    })
+                    .items_center()
+                    .justify_center()
+                    .child(svg(icon.clone()).size(px(13.5)).text_color(icon_fg))
+                    .into_element()
+            };
 
             let card = button()
                 .on_press(move || b_click.send(OnboardingNshCommand::SelectWelcomeTab(tab)))
@@ -245,14 +267,14 @@ pub(crate) fn render_welcome_step(
                 .flex_1()
                 .min_w(px(0.0))
                 .flex_col()
-                .gap(px(7.0))
-                .p(px(12.0))
+                .gap(px(7.5))
+                .p(px(13.0))
                 .rounded(px(12.0))
                 .bg(card_bg)
                 .border_1()
                 .border_color(card_border)
                 .transition_all()
-                .duration(140.0)
+                .duration(130.0)
                 .ease_out()
                 .hover(move |s| s.bg(card_hover))
                 .active(|s| s.scale(0.985))
@@ -261,23 +283,8 @@ pub(crate) fn render_welcome_step(
                         .w_full()
                         .flex_row()
                         .items_center()
-                        .gap(px(8.0))
-                        .child(
-                            view()
-                                .size(px(26.0))
-                                .rounded(px(7.5))
-                                .flex_shrink_0()
-                                .bg(icon_bg)
-                                .border_1()
-                                .border_color(if active {
-                                    with_alpha(accent, 0.28)
-                                } else {
-                                    theme.tile_border
-                                })
-                                .items_center()
-                                .justify_center()
-                                .child(svg(icon.clone()).size(px(13.5)).text_color(icon_fg)),
-                        )
+                        .gap(px(8.5))
+                        .child(leading_visual)
                         .child(
                             text(*title)
                                 .flex_1()
@@ -307,7 +314,7 @@ pub(crate) fn render_welcome_step(
     let mut col = view()
         .w_full()
         .flex_col()
-        .gap(px(16.0))
+        .gap(px(18.0))
         .child(
             view()
                 .w_full()
@@ -374,7 +381,7 @@ pub(crate) fn render_welcome_step(
 }
 
 // ============================================================================
-// Step 2: Appearance & Window
+// Step 2: Appearance & Layout
 // ============================================================================
 
 fn render_mini_mode_face(sw: &OnboardingThemeSwatch) -> View {
@@ -384,7 +391,7 @@ fn render_mini_mode_face(sw: &OnboardingThemeSwatch) -> View {
     let card = sw_color(sw.card);
     let primary = sw_color(sw.primary);
     let line = with_alpha(sw_color(sw.muted_fg), 0.44);
-    let line_soft = with_alpha(sw_color(sw.muted_fg), 0.26);
+    let line_soft = with_alpha(sw_color(sw.muted_fg), 0.24);
 
     view()
         .size_full()
@@ -435,7 +442,7 @@ fn render_mini_mode_face(sw: &OnboardingThemeSwatch) -> View {
                 .child(
                     view()
                         .w_full()
-                        .h(px(12.0))
+                        .h(px(11.0))
                         .rounded(px(3.5))
                         .bg(card)
                         .px(px(4.0))
@@ -443,7 +450,7 @@ fn render_mini_mode_face(sw: &OnboardingThemeSwatch) -> View {
                         .items_center()
                         .justify_between()
                         .child(view().w(pct(52.0)).h(px(2.5)).rounded_full().bg(line_soft))
-                        .child(view().w(px(12.0)).h(px(5.0)).rounded_full().bg(primary)),
+                        .child(view().w(px(12.0)).h(px(4.5)).rounded_full().bg(primary)),
                 ),
         )
 }
@@ -457,7 +464,6 @@ fn render_color_scheme_card(
     theme: NshTheme,
     on_press: impl Fn() + 'static,
 ) -> AnyElement {
-    let accent = theme.theme_accent();
     let preview = match mode {
         ModelThemeMode::Light => render_mini_mode_face(light_sw),
         ModelThemeMode::Dark => render_mini_mode_face(dark_sw),
@@ -482,38 +488,38 @@ fn render_color_scheme_card(
     };
 
     let bg = if active {
-        mix_hsla(
-            theme.card_surface,
-            accent,
-            if theme.dark { 0.14 } else { 0.085 },
-        )
+        primary_tint(theme.card_surface, theme, 0.12, 0.06)
     } else {
         theme.card_surface
     };
     let hover = if active { bg } else { theme.card_hover_bg };
-    let border = if active { accent } else { theme.card_border };
+    let border = if active {
+        theme.primary
+    } else {
+        with_alpha(theme.canvas_bg, 0.0)
+    };
 
     button()
         .on_press(on_press)
         .flex_1()
         .min_w(px(0.0))
         .flex_col()
-        .gap(px(7.0))
-        .p(px(7.0))
-        .rounded(px(11.0))
+        .gap(px(5.5))
+        .p(px(6.0))
+        .rounded(px(10.5))
         .bg(bg)
         .border_1()
         .border_color(border)
         .transition_all()
-        .duration(130.0)
+        .duration(120.0)
         .ease_out()
         .hover(move |s| s.bg(hover))
-        .active(|s| s.scale(0.98))
+        .active(|s| s.scale(0.985))
         .child(
             view()
                 .w_full()
-                .h(px(62.0))
-                .rounded(px(6.5))
+                .h(px(48.0))
+                .rounded(px(6.0))
                 .overflow_hidden()
                 .border_1()
                 .border_color(theme.tile_border)
@@ -538,12 +544,289 @@ fn render_color_scheme_card(
                 )
                 .children(active.then(|| {
                     svg(icons::check())
-                        .size(px(12.0))
+                        .size(px(11.5))
                         .flex_shrink_0()
-                        .text_color(accent)
+                        .text_color(theme.primary)
                 })),
         )
         .into_element()
+}
+
+fn render_mini_surface_schematic(
+    style: WorkspaceSurfaceStyle,
+    frosted: bool,
+    sw: &OnboardingThemeSwatch,
+    theme: NshTheme,
+) -> AnyElement {
+    let page = sw_color(sw.background);
+    let desk = if frosted {
+        mix_hsla(
+            sw_color(sw.sidebar),
+            sw_color(sw.fg),
+            if theme.dark { 0.08 } else { 0.04 },
+        )
+    } else {
+        sw_color(sw.sidebar)
+    };
+    let card = sw_color(sw.card);
+    let line = with_alpha(sw_color(sw.muted_fg), 0.44);
+    let line_soft = with_alpha(sw_color(sw.muted_fg), 0.24);
+    let accent = sw_color(sw.primary);
+    let hairline = scale_alpha(sw_color(sw.border), 0.9);
+
+    let side = view()
+        .w(pct(29.0))
+        .h_full()
+        .flex_shrink_0()
+        .flex_col()
+        .gap(px(3.0))
+        .p(px(4.5))
+        .bg(if style.is_tiled() {
+            desk
+        } else {
+            with_alpha(desk, 0.0)
+        })
+        .child(view().w(pct(62.0)).h(px(2.2)).rounded_full().bg(line))
+        .child(
+            view()
+                .w(pct(84.0))
+                .h(px(2.8))
+                .rounded_full()
+                .bg(with_alpha(accent, 0.85)),
+        )
+        .child(view().w(pct(56.0)).h(px(2.2)).rounded_full().bg(line_soft));
+
+    let main_sheet = view()
+        .flex_1()
+        .min_w(px(0.0))
+        .h_full()
+        .rounded(if style.is_floating_sheets() {
+            px(5.0)
+        } else {
+            px(0.0)
+        })
+        .bg(page)
+        .border_1()
+        .border_color(if style.is_floating_sheets() {
+            hairline
+        } else {
+            with_alpha(page, 0.0)
+        })
+        .p(px(4.5))
+        .flex_col()
+        .justify_between()
+        .child(
+            view()
+                .flex_col()
+                .gap(px(2.5))
+                .child(view().w(pct(52.0)).h(px(2.2)).rounded_full().bg(line))
+                .child(view().w(pct(76.0)).h(px(2.0)).rounded_full().bg(line_soft)),
+        )
+        .child(
+            view()
+                .w_full()
+                .h(px(7.5))
+                .rounded(px(2.5))
+                .bg(sw_color(sw.composer_surface)),
+        );
+
+    if style.is_floating_sheets() {
+        view()
+            .size_full()
+            .bg(desk)
+            .flex_row()
+            .child(side)
+            .child(
+                view()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .h_full()
+                    .pt(px(4.5))
+                    .pr(px(4.5))
+                    .pb(px(4.5))
+                    .flex_row()
+                    .gap(px(3.5))
+                    .child(main_sheet)
+                    .child(
+                        view()
+                            .w(pct(26.0))
+                            .h_full()
+                            .rounded(px(5.0))
+                            .bg(card)
+                            .border_1()
+                            .border_color(hairline)
+                            .p(px(3.5))
+                            .flex_col()
+                            .gap(px(2.5))
+                            .child(view().w(pct(72.0)).h(px(2.2)).rounded_full().bg(line))
+                            .child(view().w(pct(54.0)).h(px(2.0)).rounded_full().bg(line_soft)),
+                    ),
+            )
+            .into_element()
+    } else {
+        view()
+            .size_full()
+            .bg(hairline)
+            .flex_row()
+            .gap(px(1.0))
+            .child(side)
+            .child(main_sheet)
+            .child(
+                view()
+                    .w(pct(26.0))
+                    .h_full()
+                    .bg(card)
+                    .p(px(3.5))
+                    .flex_col()
+                    .gap(px(2.5))
+                    .child(view().w(pct(72.0)).h(px(2.2)).rounded_full().bg(line))
+                    .child(view().w(pct(54.0)).h(px(2.0)).rounded_full().bg(line_soft)),
+            )
+            .into_element()
+    }
+}
+
+fn render_surface_choice_card(
+    title: &'static str,
+    subtitle: &'static str,
+    active: bool,
+    preview: AnyElement,
+    theme: NshTheme,
+    on_press: impl Fn() + 'static,
+) -> AnyElement {
+    let bg = if active {
+        primary_tint(theme.card_surface, theme, 0.12, 0.06)
+    } else {
+        theme.card_surface
+    };
+    let hover = if active { bg } else { theme.card_hover_bg };
+    let border = if active {
+        theme.primary
+    } else {
+        with_alpha(theme.canvas_bg, 0.0)
+    };
+
+    button()
+        .on_press(on_press)
+        .flex_1()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(6.0))
+        .p(px(6.5))
+        .rounded(px(10.5))
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .transition_all()
+        .duration(120.0)
+        .ease_out()
+        .hover(move |s| s.bg(hover))
+        .active(|s| s.scale(0.985))
+        .child(
+            view()
+                .w_full()
+                .h(px(40.0))
+                .rounded(px(6.0))
+                .overflow_hidden()
+                .border_1()
+                .border_color(theme.tile_border)
+                .child(preview),
+        )
+        .child(
+            view()
+                .w_full()
+                .px(px(2.0))
+                .flex_col()
+                .gap(px(1.5))
+                .child(
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(4.0))
+                        .child(
+                            text(title)
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .text_size(px(11.5))
+                                .font_weight(if active {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(if active { theme.fg } else { theme.fg_secondary })
+                                .truncate(),
+                        )
+                        .children(active.then(|| {
+                            svg(icons::check())
+                                .size(px(11.5))
+                                .flex_shrink_0()
+                                .text_color(theme.primary)
+                        })),
+                )
+                .child(
+                    text(subtitle)
+                        .w_full()
+                        .text_size(px(10.5))
+                        .line_height(px(14.0))
+                        .text_color(theme.fg_muted)
+                        .truncate(),
+                ),
+        )
+        .into_element()
+}
+
+/// One clean horizontal preference row inside the grouped Layout & Window plate.
+fn render_grouped_pref_row(
+    label: &'static str,
+    subtitle: Option<&'static str>,
+    stack_vertical: bool,
+    control: AnyElement,
+    theme: NshTheme,
+) -> View {
+    let mut text_col = view()
+        .flex_1()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(1.5))
+        .child(
+            text(label)
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.fg)
+                .truncate(),
+        );
+    if let Some(sub) = subtitle {
+        text_col = text_col.child(
+            text(sub)
+                .text_size(px(10.5))
+                .text_color(theme.fg_muted)
+                .truncate(),
+        );
+    }
+
+    if stack_vertical {
+        view()
+            .w_full()
+            .px(px(12.0))
+            .py(px(9.0))
+            .flex_col()
+            .gap(px(6.5))
+            .child(text_col)
+            .child(view().w_full().flex_row().justify_end().child(control))
+    } else {
+        view()
+            .w_full()
+            .px(px(12.0))
+            .py(px(8.5))
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(10.0))
+            .child(text_col)
+            .child(view().flex_shrink_0().child(control))
+    }
 }
 
 pub(crate) fn render_appearance_step(
@@ -554,7 +837,7 @@ pub(crate) fn render_appearance_step(
     bridge: Arc<OnboardingNshBridge>,
 ) -> AnyElement {
     let locale = snap.locale;
-    let accent = theme.theme_accent();
+    let stack_controls = metrics.content_width < 395.0;
 
     // 1. Visual Color Scheme Cards
     let b_sys = bridge.clone();
@@ -563,7 +846,7 @@ pub(crate) fn render_appearance_step(
     let mode_cards = view()
         .w_full()
         .flex_row()
-        .gap(px(9.0))
+        .gap(px(8.0))
         .child(render_color_scheme_card(
             locale.tr("System", "跟随系统", "跟隨系統"),
             ModelThemeMode::System,
@@ -603,160 +886,200 @@ pub(crate) fn render_appearance_step(
     let palette_grid =
         render_palette_gallery(snap, metrics.content_width, ui, theme, bridge.clone());
 
-    // 3. Window Close Behavior + Frosted Glass
-    let side_by_side = metrics.content_width >= 380.0;
-    let b_bg_close = bridge.clone();
-    let b_quit_close = bridge.clone();
-    let bg_card = render_close_behavior_tile(
-        icons::monitor(),
-        snap.close_behavior == CloseBehavior::RunInBackground,
-        locale.tr("Run in background", "后台常驻托盘", "背景常駐系統匣"),
-        locale.tr(
-            "Keep Agents, routines & mobile pairing live",
-            "保持 Agent、定时任务与移动端随时在线",
-            "保持 Agent、排程任務與行動端隨時在線",
-        ),
-        side_by_side,
+    // 3. Workspace Surface Schematics
+    let sw = &snap.active_palette;
+    let b_surf_sheets = bridge.clone();
+    let b_surf_tiled = bridge.clone();
+    let surface_cards = view()
+        .w_full()
+        .flex_row()
+        .gap(px(8.0))
+        .child(render_surface_choice_card(
+            locale.tr("Floating sheets", "悬浮纸张", "懸浮紙張"),
+            locale.tr(
+                "Elevated cards over continuous canvas",
+                "圆角纸张悬浮于通透底板之上",
+                "圓角紙張懸浮於通透底板之上",
+            ),
+            snap.surface_style.is_floating_sheets(),
+            render_mini_surface_schematic(
+                WorkspaceSurfaceStyle::FloatingSheets,
+                snap.sidebar_frosted_glass,
+                sw,
+                theme,
+            ),
+            theme,
+            move || {
+                b_surf_sheets.send(OnboardingNshCommand::SetWorkspaceSurfaceStyle(
+                    WorkspaceSurfaceStyle::FloatingSheets,
+                ));
+            },
+        ))
+        .child(render_surface_choice_card(
+            locale.tr("Tiled panes", "平铺分栏", "平鋪分欄"),
+            locale.tr(
+                "Full-bleed split panes with hairlines",
+                "贴合窗口边界并以细线紧凑分隔",
+                "貼合視窗邊緣並以細線緊湊分隔",
+            ),
+            snap.surface_style.is_tiled(),
+            render_mini_surface_schematic(
+                WorkspaceSurfaceStyle::Tiled,
+                snap.sidebar_frosted_glass,
+                sw,
+                theme,
+            ),
+            theme,
+            move || {
+                b_surf_tiled.send(OnboardingNshCommand::SetWorkspaceSurfaceStyle(
+                    WorkspaceSurfaceStyle::Tiled,
+                ));
+            },
+        ));
+
+    // 4. Unified Grouped Layout & Window Plate (no nested card-in-card soup)
+    let sidebar_idx = match snap.sidebar_layout_style {
+        SidebarLayoutStyle::Classic => 0,
+        SidebarLayoutStyle::ActivityRail => 1,
+        SidebarLayoutStyle::CompactDock => 2,
+    };
+    let b_sb = bridge.clone();
+    let sidebar_control = segmented_control(
+        vec![
+            SegmentItem::text(locale.tr("Classic", "经典", "經典")),
+            SegmentItem::text(locale.tr("Icon rail", "侧翼栏", "側翼欄")),
+            SegmentItem::text(locale.tr("Top dock", "顶部坞", "頂部塢")),
+        ],
+        sidebar_idx,
+        true,
+        26.0,
+        false,
         theme,
-        move || {
-            b_bg_close.send(OnboardingNshCommand::SetCloseBehavior(
-                CloseBehavior::RunInBackground,
-            ));
-        },
-    );
-    let quit_card = render_close_behavior_tile(
-        icons::power(),
-        snap.close_behavior == CloseBehavior::Quit,
-        locale.tr("Quit completely", "直接退出应用", "直接結束應用程式"),
-        locale.tr(
-            "Exit Vibex when closing the main window",
-            "关闭主窗口时完全退出 Vibex",
-            "關閉主視窗時完全結束 Vibex",
-        ),
-        side_by_side,
-        theme,
-        move || {
-            b_quit_close.send(OnboardingNshCommand::SetCloseBehavior(CloseBehavior::Quit));
+        move |idx| {
+            let style = match idx {
+                1 => SidebarLayoutStyle::ActivityRail,
+                2 => SidebarLayoutStyle::CompactDock,
+                _ => SidebarLayoutStyle::Classic,
+            };
+            b_sb.send(OnboardingNshCommand::SetSidebarLayoutStyle(style));
         },
     );
 
-    let close_group: AnyElement = if side_by_side {
-        view()
-            .w_full()
-            .flex_row()
-            .items_stretch()
-            .gap(px(8.0))
-            .child(bg_card)
-            .child(quit_card)
-            .into_element()
-    } else {
-        view()
-            .w_full()
-            .flex_col()
-            .gap(px(8.0))
-            .child(bg_card)
-            .child(quit_card)
-            .into_element()
+    let right_style_idx = match snap.right_workbench_style {
+        RightWorkbenchStyle::ActivityRail => 0,
+        RightWorkbenchStyle::UnifiedPanel => 1,
     };
+    let b_rw = bridge.clone();
+    let right_control = segmented_control(
+        vec![
+            SegmentItem::text(locale.tr("Icon rail", "图标栏", "圖示欄")),
+            SegmentItem::text(locale.tr("Integrated", "集成面板", "整合面板")),
+        ],
+        right_style_idx,
+        true,
+        26.0,
+        false,
+        theme,
+        move |idx| {
+            let style = if idx == 0 {
+                RightWorkbenchStyle::ActivityRail
+            } else {
+                RightWorkbenchStyle::UnifiedPanel
+            };
+            b_rw.send(OnboardingNshCommand::SetRightWorkbenchStyle(style));
+        },
+    );
 
     let frosted = snap.sidebar_frosted_glass;
-    let b_frosted = bridge;
-    let frosted_row = view()
+    let b_frosted = bridge.clone();
+    let frosted_control = toggle_switch(frosted, false, theme, move || {
+        b_frosted.send(OnboardingNshCommand::SetSidebarFrostedGlass(!frosted));
+    });
+
+    let close_idx = match snap.close_behavior {
+        CloseBehavior::RunInBackground => 0,
+        CloseBehavior::Quit => 1,
+    };
+    let b_close = bridge;
+    let close_control = segmented_control(
+        vec![
+            SegmentItem::text(locale.tr("Background", "后台常驻", "背景常駐")),
+            SegmentItem::text(locale.tr("Quit", "直接退出", "直接結束")),
+        ],
+        close_idx,
+        true,
+        26.0,
+        false,
+        theme,
+        move |idx| {
+            let behavior = if idx == 0 {
+                CloseBehavior::RunInBackground
+            } else {
+                CloseBehavior::Quit
+            };
+            b_close.send(OnboardingNshCommand::SetCloseBehavior(behavior));
+        },
+    );
+
+    let layout_plate = view()
         .w_full()
-        .px(px(12.0))
-        .py(px(10.0))
-        .rounded(px(11.0))
-        .bg(if frosted {
-            mix_hsla(
-                theme.card_surface,
-                accent,
-                if theme.dark { 0.10 } else { 0.06 },
-            )
-        } else {
-            theme.card_surface
-        })
+        .rounded(px(11.5))
+        .bg(theme.card_surface)
         .border_1()
-        .border_color(if frosted {
-            with_alpha(accent, if theme.dark { 0.36 } else { 0.28 })
-        } else {
-            theme.card_border
-        })
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(10.0))
-        .child(
-            view()
-                .flex_1()
-                .min_w(px(0.0))
-                .flex_row()
-                .items_center()
-                .gap(px(9.0))
-                .child(
-                    view()
-                        .size(px(26.0))
-                        .rounded(px(7.0))
-                        .flex_shrink_0()
-                        .bg(if frosted {
-                            theme.status_pill_bg(accent)
-                        } else {
-                            theme.tile_surface
-                        })
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            svg(icons::panel_left())
-                                .size(px(13.0))
-                                .text_color(if frosted { accent } else { theme.fg_muted }),
-                        ),
-                )
-                .child(
-                    view()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .flex_col()
-                        .gap(px(1.5))
-                        .child(
-                            text(locale.tr(
-                                "Sidebar frosted glass",
-                                "侧栏毛玻璃质感",
-                                "側欄毛玻璃質感",
-                            ))
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.fg),
-                        )
-                        .child(
-                            text(locale.tr(
-                                "Translucent frosted material on the left sidebar",
-                                "为左侧导航栏启用半透明毛玻璃效果",
-                                "為左側導覽欄啟用半透明毛玻璃效果",
-                            ))
-                            .text_size(px(11.0))
-                            .text_color(theme.fg_muted)
-                            .truncate(),
-                        ),
-                ),
-        )
-        .child(toggle_switch(frosted, false, theme, move || {
-            b_frosted.send(OnboardingNshCommand::SetSidebarFrostedGlass(!frosted));
-        }));
+        .border_color(theme.card_border)
+        .overflow_hidden()
+        .flex_col()
+        .child(render_grouped_pref_row(
+            locale.tr("Left navigation", "左侧导航", "左側導覽"),
+            None,
+            stack_controls,
+            sidebar_control,
+            theme,
+        ))
+        .child(view().mx(px(12.0)).h(px(1.0)).bg(theme.divider_border))
+        .child(render_grouped_pref_row(
+            locale.tr("Right workbench", "右侧工作台", "右側工作台"),
+            None,
+            stack_controls,
+            right_control,
+            theme,
+        ))
+        .child(view().mx(px(12.0)).h(px(1.0)).bg(theme.divider_border))
+        .child(render_grouped_pref_row(
+            locale.tr("Frosted glass backdrop", "毛玻璃通透底板", "毛玻璃通透底板"),
+            Some(locale.tr(
+                "Translucent material across sidebar & gutters",
+                "为侧栏与悬浮纸张底板开启半透明毛玻璃质感",
+                "為側欄與懸浮紙張底板開啟半透明毛玻璃質感",
+            )),
+            false,
+            frosted_control,
+            theme,
+        ))
+        .child(view().mx(px(12.0)).h(px(1.0)).bg(theme.divider_border))
+        .child(render_grouped_pref_row(
+            locale.tr("When closing window", "关闭窗口时", "關閉視窗時"),
+            None,
+            stack_controls,
+            close_control,
+            theme,
+        ));
 
     view()
         .w_full()
         .flex_col()
-        .gap(px(15.0))
+        .gap(px(13.0))
         .child(render_step_heading(
-            locale.tr("APPEARANCE", "外观与窗口", "外觀與視窗"),
+            locale.tr("APPEARANCE & LAYOUT", "外观与布局", "外觀與佈局"),
             locale.tr(
-                "Make Vibex yours",
-                "定制你的工作台外观",
-                "自訂你的工作台外觀",
+                "Style your theme & layout",
+                "定制主题与工作区布局",
+                "自訂主題與工作區佈局",
             ),
             locale.tr(
-                "Pick a color mode and palette. Every change applies across the window live.",
-                "选择明暗模式与配色方案，整个窗口会实时呈现切换效果。",
-                "選擇明暗模式與配色方案，整個視窗會即時呈現切換效果。",
+                "Pick your color mode, palette, and workspace framing. Every choice updates live.",
+                "选择明暗模式、配色方案与核心布局结构，右侧工作台实时联动呈现。",
+                "選擇明暗模式、配色方案與核心佈局結構，右側工作台即時聯動呈現。",
             ),
             theme,
         ))
@@ -765,7 +1088,7 @@ pub(crate) fn render_appearance_step(
             view()
                 .w_full()
                 .flex_col()
-                .gap(px(8.0))
+                .gap(px(7.0))
                 .child(
                     view()
                         .w_full()
@@ -789,13 +1112,29 @@ pub(crate) fn render_appearance_step(
                 .flex_col()
                 .gap(px(8.0))
                 .child(
-                    text(locale.tr("When closing the window", "关闭窗口时", "關閉視窗時"))
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.fg),
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            text(locale.tr("Workspace layout", "工作区布局", "工作區佈局"))
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.fg),
+                        )
+                        .child(
+                            text(locale.tr(
+                                "Editable anytime in Settings → Layout",
+                                "后续可在 设置 → 布局 细调",
+                                "後續可在 設定 → 佈局 微調",
+                            ))
+                            .text_size(px(10.5))
+                            .text_color(theme.fg_muted),
+                        ),
                 )
-                .child(close_group)
-                .child(frosted_row),
+                .child(surface_cards)
+                .child(layout_plate),
         )
         .into_element()
 }
@@ -830,8 +1169,6 @@ fn render_opposite_palette_picker(
         .px(px(8.0))
         .rounded(px(6.5))
         .bg(theme.card_surface)
-        .border_1()
-        .border_color(theme.card_border)
         .flex_row()
         .items_center()
         .gap(px(5.5))
@@ -933,7 +1270,7 @@ fn render_opposite_palette_picker(
                     svg(icons::check())
                         .size(px(11.5))
                         .flex_shrink_0()
-                        .text_color(theme.theme_accent()),
+                        .text_color(theme.primary),
                 );
             }
             list = list.child(row);
@@ -979,7 +1316,6 @@ fn render_palette_gallery(
 ) -> AnyElement {
     let locale = snap.locale;
     let is_dark = theme.dark;
-    let accent = theme.theme_accent();
     let cols: usize = if content_width >= 400.0 { 3 } else { 2 };
     let collapsed_limit = cols * PALETTE_COLLAPSED_ROWS;
     let all = snap.active_palettes.clone();
@@ -1018,7 +1354,7 @@ fn render_palette_gallery(
         let has_more = all.len() > collapsed_limit;
         let hidden_count = all.len().saturating_sub(collapsed_limit);
 
-        let mut container = view().w_full().flex_col().gap(px(7.0));
+        let mut container = view().w_full().flex_col().gap(px(6.5));
         if expanded && all.len() > 8 {
             container = container.child(search_bar(
                 ui.palette_search,
@@ -1031,17 +1367,13 @@ fn render_palette_gallery(
         }
 
         for chunk in filtered.chunks(cols) {
-            let mut row = view().w_full().flex_row().items_stretch().gap(px(7.0));
+            let mut row = view().w_full().flex_row().items_stretch().gap(px(6.5));
             for sw in chunk {
                 let selected = sw.id == selected_id;
                 let theme_id = sw.id.clone();
                 let b_pick = bridge.clone();
                 let tile_bg = if selected {
-                    mix_hsla(
-                        theme.card_surface,
-                        accent,
-                        if theme.dark { 0.16 } else { 0.09 },
-                    )
+                    primary_tint(theme.card_surface, theme, 0.13, 0.07)
                 } else {
                     theme.card_surface
                 };
@@ -1064,16 +1396,20 @@ fn render_palette_gallery(
                     .items_center()
                     .gap(px(7.0))
                     .px(px(9.0))
-                    .py(px(7.5))
+                    .py(px(7.0))
                     .rounded(px(9.0))
                     .bg(tile_bg)
                     .border_1()
-                    .border_color(if selected { accent } else { theme.card_border })
+                    .border_color(if selected {
+                        theme.primary
+                    } else {
+                        with_alpha(theme.canvas_bg, 0.0)
+                    })
                     .transition_all()
                     .duration(120.0)
                     .ease_out()
                     .hover(move |s| s.bg(tile_hover))
-                    .active(|s| s.scale(0.98))
+                    .active(|s| s.scale(0.985))
                     .child(
                         view()
                             .w(px(20.0))
@@ -1110,7 +1446,7 @@ fn render_palette_gallery(
                         svg(icons::check())
                             .size(px(11.0))
                             .flex_shrink_0()
-                            .text_color(accent),
+                            .text_color(theme.primary),
                     );
                 }
                 row = row.child(tile);
@@ -1144,7 +1480,7 @@ fn render_palette_gallery(
                     }),
                     false,
                     false,
-                    26.0,
+                    24.0,
                     theme,
                     move || {
                         let next = !ui.show_all_palettes.get_untracked();
@@ -1161,108 +1497,6 @@ fn render_palette_gallery(
     .into_element()
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_close_behavior_tile(
-    icon: ImageSrc,
-    selected: bool,
-    title: &'static str,
-    description: &'static str,
-    flex_fill: bool,
-    theme: NshTheme,
-    on_press: impl Fn() + 'static,
-) -> AnyElement {
-    let accent = theme.theme_accent();
-    let bg = if selected {
-        mix_hsla(
-            theme.card_surface,
-            accent,
-            if theme.dark { 0.13 } else { 0.08 },
-        )
-    } else {
-        theme.card_surface
-    };
-    let hover = if selected { bg } else { theme.card_hover_bg };
-
-    let mut card = button()
-        .on_press(on_press)
-        .flex_col()
-        .gap(px(5.0))
-        .p(px(11.0))
-        .rounded(px(11.0))
-        .bg(bg)
-        .border_1()
-        .border_color(if selected { accent } else { theme.card_border })
-        .transition_all()
-        .duration(130.0)
-        .ease_out()
-        .hover(move |s| s.bg(hover))
-        .active(|s| s.scale(0.985))
-        .child(
-            view()
-                .w_full()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(6.0))
-                .child(
-                    view()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .flex_row()
-                        .items_center()
-                        .gap(px(7.5))
-                        .child(
-                            view()
-                                .size(px(23.0))
-                                .rounded(px(6.5))
-                                .flex_shrink_0()
-                                .bg(if selected {
-                                    theme.status_pill_bg(accent)
-                                } else {
-                                    theme.tile_surface
-                                })
-                                .items_center()
-                                .justify_center()
-                                .child(svg(icon).size(px(12.5)).text_color(if selected {
-                                    accent
-                                } else {
-                                    theme.fg_muted
-                                })),
-                        )
-                        .child(
-                            text(title)
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.fg)
-                                .truncate(),
-                        ),
-                )
-                .children(selected.then(|| {
-                    svg(icons::check())
-                        .size(px(12.5))
-                        .flex_shrink_0()
-                        .text_color(accent)
-                })),
-        )
-        .child(
-            text(description)
-                .w_full()
-                .text_size(px(11.0))
-                .line_height(px(15.5))
-                .text_color(theme.fg_muted),
-        );
-
-    if flex_fill {
-        card = card.flex_1().min_w(px(0.0));
-    } else {
-        card = card.w_full();
-    }
-
-    card.into_element()
-}
-
 // ============================================================================
 // Step 3: Coding Agents
 // ============================================================================
@@ -1274,7 +1508,6 @@ pub(crate) fn render_agents_step(
     bridge: Arc<OnboardingNshBridge>,
 ) -> AnyElement {
     let locale = snap.locale;
-    let accent = theme.theme_accent();
 
     let status_chip: AnyElement = if snap.ready_agent_count > 0 {
         let label = locale.tr_fmt(
@@ -1367,7 +1600,7 @@ pub(crate) fn render_agents_step(
             let mut spin = svg(icons::refresh())
                 .size(px(14.0))
                 .flex_shrink_0()
-                .text_color(accent);
+                .text_color(theme.primary);
             if !reduce_motion() {
                 spin = spin.animation(KeyframeAnimation::new(Keyframes::Spin).duration(1100.0));
             }
@@ -1377,8 +1610,6 @@ pub(crate) fn render_agents_step(
                 .px(px(16.0))
                 .rounded(px(12.0))
                 .bg(theme.card_surface)
-                .border_1()
-                .border_color(theme.card_border)
                 .flex_row()
                 .items_center()
                 .justify_center()
@@ -1519,7 +1750,6 @@ fn render_agent_card(
     theme: NshTheme,
     bridge: Arc<OnboardingNshBridge>,
 ) -> AnyElement {
-    let accent = theme.theme_accent();
     let is_installing = agent.status == OnboardingAgentStatus::Installing;
     let is_failed = agent.error.is_some() || agent.status == OnboardingAgentStatus::Failed;
 
@@ -1607,7 +1837,7 @@ fn render_agent_card(
             let mut spin = svg(icons::refresh())
                 .size(px(11.5))
                 .flex_shrink_0()
-                .text_color(accent);
+                .text_color(theme.primary);
             if !reduce_motion() {
                 spin = spin.animation(KeyframeAnimation::new(Keyframes::Spin).duration(950.0));
             }
@@ -1619,14 +1849,14 @@ fn render_agent_card(
                 .px(px(9.0))
                 .py(px(3.5))
                 .rounded_full()
-                .bg(theme.status_pill_bg(accent))
+                .bg(primary_wash(theme, 0.14, 0.08))
                 .child(spin)
                 .child(
                     text(pct_label)
                         .text_size(px(11.0))
                         .font_weight(FontWeight::MEDIUM)
                         .tabular_nums()
-                        .text_color(accent),
+                        .text_color(theme.primary),
                 )
                 .into_element()
         }
@@ -1659,13 +1889,11 @@ fn render_agent_card(
 
     let card_border = match agent.status {
         OnboardingAgentStatus::Ready => {
-            with_alpha(theme.success, if theme.dark { 0.34 } else { 0.40 })
+            with_alpha(theme.success, if theme.dark { 0.30 } else { 0.36 })
         }
-        OnboardingAgentStatus::Installing => {
-            with_alpha(accent, if theme.dark { 0.38 } else { 0.32 })
-        }
-        OnboardingAgentStatus::Failed => with_alpha(theme.danger, 0.45),
-        _ => theme.card_border,
+        OnboardingAgentStatus::Installing => primary_border(theme, 0.38, 0.32),
+        OnboardingAgentStatus::Failed => with_alpha(theme.danger, 0.42),
+        _ => with_alpha(theme.canvas_bg, 0.0),
     };
 
     let top_row = view()
@@ -1721,14 +1949,14 @@ fn render_agent_card(
         .w_full()
         .flex_col()
         .gap(px(8.0))
-        .px(px(12.0))
-        .py(px(10.0))
+        .px(px(12.5))
+        .py(px(10.5))
         .rounded(px(12.0))
         .bg(theme.card_surface)
         .border_1()
         .border_color(card_border)
         .transition_colors()
-        .duration(130.0)
+        .duration(120.0)
         .hover(move |s| s.bg(theme.card_hover_bg))
         .child(top_row);
 
@@ -1740,10 +1968,10 @@ fn render_agent_card(
                 .h_full()
                 .w(pct(clamped.max(4.0)))
                 .rounded_full()
-                .bg(accent)
+                .bg(theme.primary)
                 .into_element()
         } else {
-            let mut sweep = view().w(px(96.0)).h_full().rounded_full().bg(accent);
+            let mut sweep = view().w(px(96.0)).h_full().rounded_full().bg(theme.primary);
             if !reduce_motion() {
                 let sweep_motion = motion().entering(
                     MotionSpec::new(
@@ -1798,17 +2026,17 @@ fn render_agent_guide_action(
 }
 
 // ============================================================================
-// Step 4: Capabilities & Superpowers (NEW!)
+// Step 4: Capabilities & Superpowers
 // ============================================================================
 
 pub(crate) fn render_capabilities_step(
     snap: &OnboardingNshSnapshot,
     ui: OnboardingUiSignals,
+    avatar_clock: AvatarLiveClock,
     theme: NshTheme,
     bridge: Arc<OnboardingNshBridge>,
 ) -> AnyElement {
     let locale = snap.locale;
-    let accent = theme.theme_accent();
 
     let bot_enabled = snap.bot_space_enabled;
     let computer_enabled = snap.computer_use_enabled;
@@ -1822,6 +2050,23 @@ pub(crate) fn render_capabilities_step(
         let b3 = bridge.clone();
         let b4 = bridge.clone();
 
+        let bot_hero = demo_bot_avatar("preset-kitty", Some(BotAvatarColor::Amber));
+        let bot_leading = view()
+            .size(px(36.0))
+            .flex_shrink_0()
+            .items_center()
+            .justify_center()
+            .child(bot_avatar_live_passive(
+                "onboarding-cap-bot-card",
+                &bot_hero,
+                BotExpressionState::Working,
+                34.0,
+                theme.dark,
+                false,
+                avatar_clock,
+            ))
+            .into_element();
+
         view()
             .w_full()
             .flex_col()
@@ -1829,14 +2074,14 @@ pub(crate) fn render_capabilities_step(
             .child(render_capability_card(
                 OnboardingCapabilityId::BotSpace,
                 selected == OnboardingCapabilityId::BotSpace,
+                Some(bot_leading),
                 icons::bot(),
-                locale.tr("Bot Space & Workflows", "Bot 空间与工作流", "Bot 空間與工作流"),
-                locale.tr("Recommended", "推荐开启", "推薦開啟"),
-                theme.info,
+                locale.tr("Vibex Bot Space", "Vibex Bot 空间", "Vibex Bot 空間"),
+                locale.tr("Signature", "旗舰特性", "旗艦特性"),
                 locale.tr(
-                    "Autonomous Bot teams, visual multi-agent DAG workflows, Peer Link & Cloud Assistants.",
-                    "切换至专属 Bot 空间，编排多 Agent 流程图、Bot 互联、定时例程与云端助手。",
-                    "切換至專屬 Bot 空間，編排多 Agent 流程圖、Bot 互聯、定時排程與雲端助手。",
+                    "Adopt expressive 3D AI companions with persistent memory—chat naturally to delegate coding workers, group rooms, routines & Live Stage.",
+                    "领养具备立体 3D 形象与长期记忆的专属 AI 伙伴，自然对话即可委派后台编码、多 Bot 群聊、定时例程与实时舞台。",
+                    "領養具備立體 3D 形象與長期記憶的專屬 AI 夥伴，自然對話即可委派背景編碼、多 Bot 群聊、定時排程與即時舞台。",
                 ),
                 bot_enabled,
                 ui,
@@ -1846,6 +2091,7 @@ pub(crate) fn render_capabilities_step(
             .child(render_capability_card(
                 OnboardingCapabilityId::ComputerUse,
                 selected == OnboardingCapabilityId::ComputerUse,
+                None,
                 icons::monitor(),
                 locale.tr(
                     "Computer Use & Browser",
@@ -1853,7 +2099,6 @@ pub(crate) fn render_capabilities_step(
                     "電腦操控與內建瀏覽器",
                 ),
                 locale.tr("Approval gated", "审批护航", "審批護航"),
-                theme.warning,
                 locale.tr(
                     "Built-in CDP Browser is always ready; enable Computer Use for approval-gated desktop control.",
                     "内置 CDP 浏览器开箱即用；开启后可授权 Agent 在人工审批护航下操作桌面应用。",
@@ -1867,10 +2112,10 @@ pub(crate) fn render_capabilities_step(
             .child(render_capability_card(
                 OnboardingCapabilityId::VoiceInput,
                 selected == OnboardingCapabilityId::VoiceInput,
+                None,
                 icons::mic(),
                 locale.tr("Voice Input", "语音输入", "語音輸入"),
                 locale.tr("Local / Cloud", "本地 / 云端", "本機 / 雲端"),
-                theme.chart_color(1),
                 locale.tr(
                     "Dictate prompts right in the composer with offline Whisper models or cloud STT providers.",
                     "在输入框一键语音输入，支持离线本地语音模型或云端语音转写服务。",
@@ -1884,6 +2129,7 @@ pub(crate) fn render_capabilities_step(
             .child(render_capability_card(
                 OnboardingCapabilityId::Worktrees,
                 selected == OnboardingCapabilityId::Worktrees,
+                None,
                 icons::git_branch(),
                 locale.tr(
                     "Parallel Git Worktrees",
@@ -1891,7 +2137,6 @@ pub(crate) fn render_capabilities_step(
                     "預設並行 Worktree 隔離",
                 ),
                 locale.tr("Git isolation", "分支隔离", "分支隔離"),
-                theme.success,
                 locale.tr(
                     "Launch new coding sessions in isolated Git worktrees so parallel Agents never collide.",
                     "新建编程会话默认使用独立 Git Worktree，多 Agent 同时改代码互不冲突。",
@@ -1907,20 +2152,20 @@ pub(crate) fn render_capabilities_step(
 
     let ecosystem_note = view()
         .w_full()
-        .px(px(12.0))
-        .py(px(9.5))
-        .rounded(px(10.0))
-        .bg(theme.status_pill_bg(accent))
+        .px(px(12.5))
+        .py(px(10.0))
+        .rounded(px(10.5))
+        .bg(theme.card_surface)
         .border_1()
-        .border_color(with_alpha(accent, if theme.dark { 0.24 } else { 0.18 }))
+        .border_color(theme.card_border)
         .flex_row()
         .items_center()
-        .gap(px(8.0))
+        .gap(px(8.5))
         .child(
             svg(icons::sparkles())
                 .size(px(13.5))
                 .flex_shrink_0()
-                .text_color(accent),
+                .text_color(theme.fg_muted),
         )
         .child(
             text(locale.tr(
@@ -1932,7 +2177,7 @@ pub(crate) fn render_capabilities_step(
             .min_w(px(0.0))
             .text_size(px(11.0))
             .line_height(px(16.0))
-            .text_color(theme.fg_secondary),
+            .text_color(theme.fg_muted),
         );
 
     view()
@@ -1947,9 +2192,9 @@ pub(crate) fn render_capabilities_step(
                 "按需開啟進階能力",
             ),
             locale.tr(
-                "Vibex goes far beyond chat. Click any card to preview it live and toggle what you want ready on day one.",
-                "Vibex 不止于对话。点击卡片实时预览，自由开关想要首日就绪的进阶能力。",
-                "Vibex 不止於對話。點擊卡片即時預覽，自由開關想要首日就緒的進階能力。",
+                "Vibex goes far beyond chat. Select any card to preview it live and toggle what you want ready on day one.",
+                "Vibex 不止于对话。悬停或点击卡片即可实时预览，自由开关想要首日就绪的进阶能力。",
+                "Vibex 不止於對話。懸停或點擊卡片即可即時預覽，自由開關想要首日就緒的進階能力。",
             ),
             theme,
         ))
@@ -1962,23 +2207,18 @@ pub(crate) fn render_capabilities_step(
 fn render_capability_card(
     id: OnboardingCapabilityId,
     selected: bool,
+    custom_leading: Option<AnyElement>,
     icon: ImageSrc,
     title: &'static str,
     badge: &'static str,
-    badge_color: Hsla,
     description: &'static str,
     enabled: bool,
     ui: OnboardingUiSignals,
     theme: NshTheme,
     on_toggle: impl Fn() + 'static,
 ) -> AnyElement {
-    let accent = theme.theme_accent();
     let card_bg = if selected {
-        mix_hsla(
-            theme.card_surface,
-            accent,
-            if theme.dark { 0.13 } else { 0.075 },
-        )
+        primary_tint(theme.card_surface, theme, 0.10, 0.05)
     } else {
         theme.card_surface
     };
@@ -1988,22 +2228,47 @@ fn render_capability_card(
         theme.card_hover_bg
     };
     let border = if selected {
-        with_alpha(accent, if theme.dark { 0.48 } else { 0.36 })
+        primary_border(theme, 0.44, 0.36)
     } else {
-        theme.card_border
+        with_alpha(theme.canvas_bg, 0.0)
     };
+
+    let leading = custom_leading.unwrap_or_else(|| {
+        view()
+            .size(px(34.0))
+            .rounded(px(9.0))
+            .flex_shrink_0()
+            .bg(if enabled || selected {
+                primary_wash(theme, 0.14, 0.08)
+            } else {
+                theme.tile_surface
+            })
+            .border_1()
+            .border_color(if enabled || selected {
+                primary_border(theme, 0.24, 0.18)
+            } else {
+                theme.tile_border
+            })
+            .items_center()
+            .justify_center()
+            .child(svg(icon).size(px(15.5)).text_color(if enabled || selected {
+                theme.primary
+            } else {
+                theme.fg_muted
+            }))
+            .into_element()
+    });
 
     view()
         .w_full()
-        .px(px(12.0))
-        .py(px(10.5))
+        .px(px(12.5))
+        .py(px(11.0))
         .rounded(px(12.0))
         .bg(card_bg)
         .border_1()
         .border_color(border)
-        .cursor_pointer()
         .transition_all()
-        .duration(130.0)
+        .duration(120.0)
         .ease_out()
         .hover(move |s| s.bg(card_hover))
         .on_press(move |_: &PressEvent| ui.selected_capability.set(id))
@@ -2011,30 +2276,7 @@ fn render_capability_card(
         .flex_row()
         .items_center()
         .gap(px(11.0))
-        .child(
-            view()
-                .size(px(34.0))
-                .rounded(px(9.0))
-                .flex_shrink_0()
-                .bg(if enabled || selected {
-                    theme.status_pill_bg(badge_color)
-                } else {
-                    theme.tile_surface
-                })
-                .border_1()
-                .border_color(if enabled || selected {
-                    with_alpha(badge_color, 0.28)
-                } else {
-                    theme.tile_border
-                })
-                .items_center()
-                .justify_center()
-                .child(svg(icon).size(px(16.0)).text_color(if enabled || selected {
-                    badge_color
-                } else {
-                    theme.fg_muted
-                })),
-        )
+        .child(leading)
         .child(
             view()
                 .flex_1()
@@ -2060,12 +2302,12 @@ fn render_capability_card(
                                 .px(px(6.5))
                                 .py(px(1.5))
                                 .rounded_full()
-                                .bg(theme.status_pill_bg(badge_color))
+                                .bg(theme.segmented_track(true))
                                 .child(
                                     text(badge)
                                         .text_size(px(10.0))
                                         .font_weight(FontWeight::MEDIUM)
-                                        .text_color(badge_color),
+                                        .text_color(theme.fg_muted),
                                 ),
                         ),
                 )
@@ -2097,7 +2339,6 @@ pub(crate) fn render_launchpad_step(
     bridge: Arc<OnboardingNshBridge>,
 ) -> AnyElement {
     let locale = snap.locale;
-    let accent = theme.theme_accent();
 
     // 1. Project folder card
     let has_path = snap.selected_workspace_path.is_some();
@@ -2156,19 +2397,15 @@ pub(crate) fn render_launchpad_step(
         .p(px(13.0))
         .rounded(px(12.0))
         .bg(if has_path {
-            mix_hsla(
-                theme.card_surface,
-                accent,
-                if theme.dark { 0.13 } else { 0.075 },
-            )
+            primary_tint(theme.card_surface, theme, 0.12, 0.06)
         } else {
             theme.card_surface
         })
         .border_1()
         .border_color(if has_path {
-            with_alpha(accent, if theme.dark { 0.48 } else { 0.38 })
+            primary_border(theme, 0.50, 0.45)
         } else {
-            theme.card_border
+            with_alpha(theme.canvas_bg, 0.0)
         })
         .flex_row()
         .items_center()
@@ -2179,20 +2416,20 @@ pub(crate) fn render_launchpad_step(
                 .rounded(px(9.0))
                 .flex_shrink_0()
                 .bg(if has_path {
-                    theme.status_pill_bg(accent)
+                    primary_wash(theme, 0.18, 0.10)
                 } else {
                     theme.tile_surface
                 })
                 .border_1()
                 .border_color(if has_path {
-                    with_alpha(accent, 0.30)
+                    primary_border(theme, 0.28, 0.22)
                 } else {
                     theme.tile_border
                 })
                 .items_center()
                 .justify_center()
-                .child(svg(icons::folder()).size(px(16.5)).text_color(if has_path {
-                    accent
+                .child(svg(icons::folder()).size(px(16.0)).text_color(if has_path {
+                    theme.primary
                 } else {
                     theme.fg_secondary
                 })),
@@ -2222,15 +2459,13 @@ pub(crate) fn render_launchpad_step(
     // 2. Local CLI history import card (optional)
     let history_card = render_history_card(&snap.history, locale, theme, bridge.clone());
 
-    // 3. Starting destination selector
+    // 3. Starting destination selector (full-width concentric control)
     let b_target = bridge.clone();
     let launch_target_card = view()
         .w_full()
         .p(px(13.0))
         .rounded(px(12.0))
         .bg(theme.card_surface)
-        .border_1()
-        .border_color(theme.card_border)
         .flex_col()
         .gap(px(9.0))
         .child(
@@ -2255,7 +2490,7 @@ pub(crate) fn render_launchpad_step(
                     .text_color(theme.fg_muted),
                 ),
         )
-        .child(segmented_control(
+        .child(full_width_segmented(
             vec![
                 SegmentItem::with_icon(
                     OnboardingLaunchTarget::Workbench.label(locale),
@@ -2267,13 +2502,12 @@ pub(crate) fn render_launchpad_step(
                 ),
                 SegmentItem::with_icon(
                     OnboardingLaunchTarget::ConfigCenter.label(locale),
-                    icons::extension_puzzle(),
+                    icons::codicon_extensions(),
                 ),
             ],
             snap.launch_target.index(),
             true,
-            32.0,
-            false,
+            34.0,
             theme,
             move |idx| {
                 b_target.send(OnboardingNshCommand::SetLaunchTarget(
@@ -2290,19 +2524,15 @@ pub(crate) fn render_launchpad_step(
         .p(px(13.0))
         .rounded(px(12.0))
         .bg(if pairing {
-            mix_hsla(
-                theme.card_surface,
-                accent,
-                if theme.dark { 0.13 } else { 0.075 },
-            )
+            primary_tint(theme.card_surface, theme, 0.12, 0.06)
         } else {
             theme.card_surface
         })
         .border_1()
         .border_color(if pairing {
-            with_alpha(accent, if theme.dark { 0.48 } else { 0.38 })
+            primary_border(theme, 0.50, 0.45)
         } else {
-            theme.card_border
+            with_alpha(theme.canvas_bg, 0.0)
         })
         .flex_row()
         .items_center()
@@ -2313,13 +2543,13 @@ pub(crate) fn render_launchpad_step(
                 .rounded(px(9.0))
                 .flex_shrink_0()
                 .bg(if pairing {
-                    theme.status_pill_bg(accent)
+                    primary_wash(theme, 0.18, 0.10)
                 } else {
                     theme.tile_surface
                 })
                 .border_1()
                 .border_color(if pairing {
-                    with_alpha(accent, 0.30)
+                    primary_border(theme, 0.28, 0.22)
                 } else {
                     theme.tile_border
                 })
@@ -2327,8 +2557,12 @@ pub(crate) fn render_launchpad_step(
                 .justify_center()
                 .child(
                     svg(icons::smartphone())
-                        .size(px(16.5))
-                        .text_color(if pairing { accent } else { theme.fg_secondary }),
+                        .size(px(16.0))
+                        .text_color(if pairing {
+                            theme.primary
+                        } else {
+                            theme.fg_secondary
+                        }),
                 ),
         )
         .child(
@@ -2370,7 +2604,7 @@ pub(crate) fn render_launchpad_step(
     let mut root = view()
         .w_full()
         .flex_col()
-        .gap(px(14.0))
+        .gap(px(15.0))
         .child(render_step_heading(
             locale.tr("LAUNCHPAD", "工作区与启程", "工作區與啟程"),
             locale.tr("Ready to launch", "准备就绪，立即启程", "準備就緒，立即啟程"),
@@ -2396,14 +2630,13 @@ fn render_history_card(
     theme: NshTheme,
     bridge: Arc<OnboardingNshBridge>,
 ) -> Option<AnyElement> {
-    let accent = theme.theme_accent();
     match history {
         OnboardingHistorySnapshot::Hidden => None,
         OnboardingHistorySnapshot::Scanning => {
             let mut spin = svg(icons::refresh())
                 .size(px(13.5))
                 .flex_shrink_0()
-                .text_color(accent);
+                .text_color(theme.primary);
             if !reduce_motion() {
                 spin = spin.animation(KeyframeAnimation::new(Keyframes::Spin).duration(1050.0));
             }
@@ -2413,8 +2646,6 @@ fn render_history_card(
                     .p(px(12.0))
                     .rounded(px(12.0))
                     .bg(theme.card_surface)
-                    .border_1()
-                    .border_color(theme.card_border)
                     .flex_row()
                     .items_center()
                     .gap(px(9.0))
@@ -2444,7 +2675,7 @@ fn render_history_card(
                 &[("count", total_new.to_string())],
             );
             let b_review = bridge.clone();
-            let mut folder_list = view().w_full().flex_col().gap(px(6.0));
+            let mut folder_list = view().w_full().flex_col().gap(px(5.5));
             for folder in folders {
                 let checked = folder.selected;
                 let root = folder.workspace_root.clone();
@@ -2467,17 +2698,13 @@ fn render_history_card(
                         .py(px(7.0))
                         .rounded(px(8.0))
                         .bg(if checked {
-                            mix_hsla(
-                                theme.tile_surface,
-                                accent,
-                                if theme.dark { 0.16 } else { 0.09 },
-                            )
+                            primary_tint(theme.tile_surface, theme, 0.14, 0.06)
                         } else {
                             theme.tile_surface
                         })
                         .border_1()
                         .border_color(if checked {
-                            with_alpha(accent, 0.42)
+                            primary_border(theme, 0.42, 0.36)
                         } else {
                             theme.tile_border
                         })
@@ -2490,7 +2717,7 @@ fn render_history_card(
                                 .rounded(px(4.5))
                                 .flex_shrink_0()
                                 .bg(if checked {
-                                    accent
+                                    theme.primary
                                 } else {
                                     theme.segmented_track(true)
                                 })
@@ -2499,7 +2726,7 @@ fn render_history_card(
                                 .children(checked.then(|| {
                                     svg(icons::check())
                                         .size(px(10.5))
-                                        .text_color(vibex_nsh_ui::contrast_fg(accent))
+                                        .text_color(vibex_nsh_ui::contrast_fg(theme.primary))
                                 })),
                         )
                         .child(
@@ -2526,8 +2753,6 @@ fn render_history_card(
                     .p(px(13.0))
                     .rounded(px(12.0))
                     .bg(theme.card_surface)
-                    .border_1()
-                    .border_color(theme.card_border)
                     .flex_col()
                     .gap(px(9.0))
                     .child(
@@ -2548,7 +2773,7 @@ fn render_history_card(
                                         svg(icons::import())
                                             .size(px(14.5))
                                             .flex_shrink_0()
-                                            .text_color(accent),
+                                            .text_color(theme.primary),
                                     )
                                     .child(
                                         text(title)
@@ -2613,8 +2838,6 @@ fn render_compact_summary_chips(
                 .py(px(5.0))
                 .rounded(px(8.0))
                 .bg(theme.card_surface)
-                .border_1()
-                .border_color(theme.card_border)
                 .flex_row()
                 .items_center()
                 .gap(px(6.0))
@@ -2657,8 +2880,6 @@ fn render_compact_summary_chips(
                 .py(px(5.0))
                 .rounded(px(8.0))
                 .bg(theme.card_surface)
-                .border_1()
-                .border_color(theme.card_border)
                 .flex_row()
                 .items_center()
                 .gap(px(6.0))

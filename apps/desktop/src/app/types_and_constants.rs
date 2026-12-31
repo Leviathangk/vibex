@@ -934,6 +934,17 @@ pub(in crate::app) struct ComposerSubmissionLocator {
 pub(in crate::app) const SIDEBAR_HOVER_PREVIEW_CLOSE_DELAY: Duration = Duration::from_millis(120);
 pub(in crate::app) const SIDEBAR_HOVER_PREVIEW_SUPPRESS_DELAY: Duration =
     Duration::from_millis(450);
+
+/// Distinct hover zones that keep the collapsed sidebar's floating hover
+/// preview open while the pointer rests in any of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(in crate::app) enum SidebarHoverSource {
+    TitleToggle = 1 << 0,
+    RailProjects = 1 << 1,
+    RailBots = 1 << 2,
+    FloatingPanel = 1 << 3,
+}
 pub(in crate::app) const NEW_SESSION_PROJECT_MENU_TRANSITION_DURATION: Duration =
     Duration::from_millis(75);
 pub(in crate::app) const NEW_SESSION_PROJECT_MENU_MAX_HEIGHT: f32 = 360.0;
@@ -3871,6 +3882,13 @@ pub(in crate::app) fn runtime_token_usage_snapshot(
     session_id: &VibexSessionId,
 ) -> vibex_core::VibexResult<Option<AgentTokenUsage>> {
     runtime.agent_token_usage_snapshot(session_id)
+}
+
+pub(in crate::app) fn runtime_session_turn_token_usage(
+    runtime: &DesktopRuntime,
+    session_id: &VibexSessionId,
+) -> vibex_core::VibexResult<Vec<vibex_core::AgentSessionTurnTokenUsage>> {
+    runtime.agent_session_turn_token_usage(session_id)
 }
 
 pub(in crate::app) async fn announce_created_session_before_initial_message<C, F, T>(

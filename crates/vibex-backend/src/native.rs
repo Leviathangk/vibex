@@ -836,12 +836,18 @@ impl AgentBackend for NativeBackend {
         Box::pin(async move {
             request.validate()?;
             runtime.ensure_accepting_actions()?;
-            runtime
+            let permission_request_id = request.payload.resolution.request_id.clone();
+            let resolution_note = request.payload.resolution.note.clone();
+            let item = runtime
                 .agent()
                 .manager()
                 .resolve_permission(request.payload)
-                .await
-                .map_err(Into::into)
+                .await?;
+            runtime
+                .management()
+                .automation()
+                .auto_resume_for_permission(&permission_request_id, resolution_note);
+            Ok(item)
         })
     }
 
@@ -1205,6 +1211,19 @@ impl AgentBackend for NativeBackend {
             runtime.ensure_accepting_actions()?;
             runtime
                 .agent_token_usage_snapshot(&session_id)
+                .map_err(Into::into)
+        })
+    }
+
+    fn session_turn_token_usage(
+        &self,
+        session_id: VibexSessionId,
+    ) -> BackendFuture<'_, Vec<vibex_core::AgentSessionTurnTokenUsage>> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .agent_session_turn_token_usage(&session_id)
                 .map_err(Into::into)
         })
     }
@@ -1598,6 +1617,7 @@ impl SidebarBackend for NativeBackend {
                 SidebarOrganizationView::from_desktop_ui_state(&state.state).to_remote();
             snapshot.vibex_bot_enabled = state.state.bot_sidebar.enabled;
             snapshot.repo_hub_enabled = true;
+            snapshot.workflows_enabled = state.state.developer.workflows_beta;
             Ok(snapshot)
         })
     }
@@ -1882,6 +1902,7 @@ impl SidebarBackend for NativeBackend {
                 SidebarOrganizationView::from_desktop_ui_state(&saved.state).to_remote();
             snapshot.vibex_bot_enabled = saved.state.bot_sidebar.enabled;
             snapshot.repo_hub_enabled = true;
+            snapshot.workflows_enabled = saved.state.developer.workflows_beta;
             Ok(snapshot)
         })
     }

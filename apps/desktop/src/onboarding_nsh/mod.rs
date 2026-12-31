@@ -22,20 +22,22 @@ pub mod showcases;
 pub mod steps;
 pub mod wiring;
 
-use std::f32::consts::TAU;
 use std::sync::Arc;
 
 use nsh_base::button;
 use nsh_core::{
     animation::{Easing, KeyframeTiming, MotionChannel, MotionSpec},
+    canvas::CanvasGradient,
     element::{ImageSrc, overlay},
     geometry::{Point, Points},
     overlay::{Align, Placement},
     prelude::*,
 };
+use vibex_bot_ui::avatar::{AvatarLiveClock, use_avatar_clock};
+use vibex_core::{BotAvatar, BotAvatarColor, BotAvatarKind};
 use vibex_desktop_model::{
     CloseBehavior, DEFAULT_NETWORK_PROXY_BYPASS, LocaleMode, NetworkProxyMode, NetworkProxyUiState,
-    ThemeMode as ModelThemeMode,
+    RightWorkbenchStyle, SidebarLayoutStyle, ThemeMode as ModelThemeMode, WorkspaceSurfaceStyle,
 };
 use vibex_nsh_ui::{
     NshBridge, NshLocale, NshTheme, NshThemePalette, NshUiAppearance, SegmentItem, ThemeRgba,
@@ -43,24 +45,26 @@ use vibex_nsh_ui::{
     modal_scrim_motion_spec, play_motion_from_start, popover_enter_motion_spec, primary_btn,
     segmented_control, text_field, to_hsla, use_bridge_snapshot, with_alpha,
 };
+use vibex_ui::bot_avatar::gallery_preset_by_id;
 
 use crate::app::TITLE_BAR_HEIGHT;
 use crate::onboarding::{self, OnboardingAgentStatus, WelcomeShowcaseSurface};
 
 const SPLIT_STAGE_BREAKPOINT: f32 = 880.0;
-const STAGE_SPLIT_MAX_WIDTH: f32 = 1020.0;
+const STAGE_SPLIT_MAX_WIDTH: f32 = 1080.0;
 const STAGE_COMPACT_MAX_WIDTH: f32 = 580.0;
-const STAGE_MAX_HEIGHT: f32 = 656.0;
+const STAGE_MAX_HEIGHT: f32 = 684.0;
 const STAGE_MIN_HEIGHT: f32 = 340.0;
 
 /// Which UI engine renders the desktop onboarding takeover.
 ///
-/// Both renderers remain available side by side from
-/// `Settings -> General -> Setup guide` for direct comparison.
+/// Defaults to the classic GPUI onboarding flow; both renderers remain
+/// available side by side from `Settings -> General -> Setup guide` for
+/// direct comparison.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum OnboardingRenderer {
-    #[default]
     Nsh,
+    #[default]
     Gpui,
 }
 
@@ -207,7 +211,7 @@ impl WelcomeShowcaseTab {
     pub fn label(self, locale: NshLocale) -> &'static str {
         match self {
             Self::Workbench => locale.tr("Workbench", "工作台", "工作台"),
-            Self::BotSpace => locale.tr("Bot Space", "Bot 空间", "Bot 空間"),
+            Self::BotSpace => locale.tr("Vibex Bot", "Vibex Bot", "Vibex Bot"),
             Self::Mobile => locale.tr("Mobile", "移动端", "行動端"),
             Self::Tui => locale.tr("TUI", "TUI", "TUI"),
         }
@@ -221,9 +225,9 @@ impl WelcomeShowcaseTab {
                 "原生多 Agent 程式工作台",
             ),
             Self::BotSpace => locale.tr(
-                "Autonomous Bot teams & workflows",
-                "自主 Bot 团队与可视化工作流",
-                "自主 Bot 團隊與視覺化工作流",
+                "3D AI companions & Bot Space",
+                "立体 3D AI 伙伴与专属空间",
+                "立體 3D AI 夥伴與專屬空間",
             ),
             Self::Mobile => locale.tr(
                 "Stay in control anywhere",
@@ -241,7 +245,7 @@ impl WelcomeShowcaseTab {
     pub const fn platform_badge(self) -> &'static str {
         match self {
             Self::Workbench => "macOS · Win · Linux",
-            Self::BotSpace => "Bots · DAG · Live Stage",
+            Self::BotSpace => "3D · Memory · Workers",
             Self::Mobile => "iOS · Android · E2EE",
             Self::Tui => "CLI · SSH · Loopback",
         }
@@ -255,9 +259,9 @@ impl WelcomeShowcaseTab {
                 "原生 GPU 加速介面，一屏整合 60+ 程式 Agent、Git 變更、Worktree 並行分支與內建終端機。",
             ),
             Self::BotSpace => locale.tr(
-                "Coordinate autonomous Bot teammates with visual multi-agent workflows, Peer Link, Cloud Assistants, and Live Stage.",
-                "组建专属 Bot 团队，支持多 Agent 流程图编排、Bot 互联、云端助手与内置浏览器/桌面舞台。",
-                "組建專屬 Bot 團隊，支援多 Agent 流程圖編排、Bot 互聯、雲端助手與內建瀏覽器/桌面舞台。",
+                "Adopt expressive 3D Bot companions with persistent memory—chat naturally to delegate coding workers, run group rooms, routines, Live Stage & Peer Link.",
+                "领养拥有立体 3D 形象与长期记忆的专属 AI 伙伴，自然对话即可委派后台编码、多 Bot 群聊协作、定时例程与跨端互联。",
+                "領養擁有立體 3D 形象與長期記憶的專屬 AI 夥伴，自然對話即可委派背景編碼、多 Bot 群聊協作、定時排程與跨端互聯。",
             ),
             Self::Mobile => locale.tr(
                 "Scan to pair over E2E encryption, follow live turns, approve tool calls, or give Agents a virtual phone screen.",
@@ -349,6 +353,7 @@ pub struct OnboardingThemeSwatch {
     pub sidebar_accent: ThemeRgba,
     pub sidebar_primary: ThemeRgba,
     pub card: ThemeRgba,
+    pub composer_surface: ThemeRgba,
     pub muted: ThemeRgba,
     pub border: ThemeRgba,
     pub primary: ThemeRgba,
@@ -368,8 +373,9 @@ impl Default for OnboardingThemeSwatch {
             sidebar_accent: p.surface_subtle,
             sidebar_primary: p.primary,
             card: p.surface_card,
+            composer_surface: p.input_bg,
             muted: p.surface_subtle,
-            border: p.surface_hover,
+            border: ThemeRgba::from_rgba8(p.fg.r(), p.fg.g(), p.fg.b(), 26),
             primary: p.primary,
             primary_fg: p.primary_fg,
             fg: p.fg,
@@ -442,6 +448,9 @@ pub struct OnboardingNshSnapshot {
     pub opposite_palettes: Vec<OnboardingThemeSwatch>,
     pub close_behavior: CloseBehavior,
     pub sidebar_frosted_glass: bool,
+    pub surface_style: WorkspaceSurfaceStyle,
+    pub sidebar_layout_style: SidebarLayoutStyle,
+    pub right_workbench_style: RightWorkbenchStyle,
 
     // Step 3: Agents & Proxy
     pub is_local_authority: bool,
@@ -489,6 +498,9 @@ impl Default for OnboardingNshSnapshot {
             opposite_palettes: Vec::new(),
             close_behavior: CloseBehavior::RunInBackground,
             sidebar_frosted_glass: false,
+            surface_style: WorkspaceSurfaceStyle::default(),
+            sidebar_layout_style: SidebarLayoutStyle::default(),
+            right_workbench_style: RightWorkbenchStyle::default(),
             is_local_authority: true,
             refreshing_agents: false,
             agents: Vec::new(),
@@ -525,6 +537,9 @@ pub enum OnboardingNshCommand {
     },
     SetCloseBehavior(CloseBehavior),
     SetSidebarFrostedGlass(bool),
+    SetWorkspaceSurfaceStyle(WorkspaceSurfaceStyle),
+    SetSidebarLayoutStyle(SidebarLayoutStyle),
+    SetRightWorkbenchStyle(RightWorkbenchStyle),
     RefreshAgents,
     InstallManagedAgent(String),
     ConfigureAgent(String),
@@ -561,6 +576,7 @@ pub(crate) struct OnboardingUiSignals {
     pub show_all_agents: Signal<bool>,
     pub agent_search: Signal<String>,
     pub selected_capability: Signal<OnboardingCapabilityId>,
+    pub bot_showcase_preset: Signal<usize>,
     pub proxy_modal_open: Signal<bool>,
     pub proxy_mode_draft: Signal<NetworkProxyMode>,
     pub proxy_url_draft: Signal<String>,
@@ -578,6 +594,7 @@ impl OnboardingUiSignals {
             show_all_agents: signal(false),
             agent_search: signal(String::new()),
             selected_capability: signal(OnboardingCapabilityId::BotSpace),
+            bot_showcase_preset: signal(0),
             proxy_modal_open: signal(false),
             proxy_mode_draft: signal(NetworkProxyMode::System),
             proxy_url_draft: signal(String::new()),
@@ -639,11 +656,11 @@ impl NshStageMetrics {
         let avail_h = (vh - title_bar_h - outer_pad_y * 2.0).max(STAGE_MIN_HEIGHT);
         let stage_height = avail_h.min(STAGE_MAX_HEIGHT);
         let showcase_width = if show_showcase {
-            (stage_width * 0.435).clamp(356.0, 444.0)
+            (stage_width * 0.46).clamp(384.0, 496.0)
         } else {
             0.0
         };
-        let pane_pad_x = if vw < 540.0 { 20.0 } else { 32.0 };
+        let pane_pad_x = if vw < 540.0 { 20.0 } else { 34.0 };
         let left_width = stage_width - showcase_width;
         let content_width = (left_width - pane_pad_x * 2.0).max(220.0);
 
@@ -679,6 +696,7 @@ fn showcase_transition_spec(forward: bool) -> MotionSpec {
 pub fn OnboardingNshRoot() -> impl IntoElement {
     let (bridge, snapshot) = use_bridge_snapshot::<OnboardingNshSnapshot, OnboardingNshCommand>();
     let ui = OnboardingUiSignals::new();
+    let avatar_clock = use_avatar_clock();
 
     // Persistent motion handles so step transitions glide cleanly without
     // replaying on minor state toggles (theme picks, switches, searches).
@@ -764,7 +782,7 @@ pub fn OnboardingNshRoot() -> impl IntoElement {
         let mat_bg = mix_hsla(
             theme.canvas_bg,
             theme.surface_card,
-            if theme.dark { 0.42 } else { 0.62 },
+            if theme.dark { 0.50 } else { 0.72 },
         );
 
         let backdrop = render_ambient_backdrop(
@@ -777,6 +795,7 @@ pub fn OnboardingNshRoot() -> impl IntoElement {
             &snap,
             metrics,
             ui,
+            avatar_clock,
             theme,
             stage_motion,
             body_motion,
@@ -822,51 +841,32 @@ pub fn OnboardingNshRoot() -> impl IntoElement {
         .child(proxy_layer)
 }
 
-/// Hardware-accelerated architectural canvas backdrop with ultra-subtle dot grid
-/// and soft theme-accented ambient luminance pools.
+/// Restrained architectural backdrop with a smooth top vertical illumination
+/// wash derived directly from `theme.primary` (matching the GPUI onboarding
+/// palette — neutral graphite/ivory on default themes, chromatic only on
+/// chromatic themes, never forced blue).
 fn render_ambient_backdrop(width: f32, height: f32, theme: NshTheme) -> AnyElement {
-    let accent = theme.theme_accent();
-    let glow_primary = with_alpha(accent, if theme.dark { 0.085 } else { 0.052 });
-    let glow_secondary = with_alpha(theme.chart_color(1), if theme.dark { 0.06 } else { 0.038 });
-    let dot_color = with_alpha(theme.fg_muted, if theme.dark { 0.10 } else { 0.095 });
+    let wash_top = primary_wash(theme, 0.065, 0.040);
+    let wash_clear = with_alpha(theme.primary, 0.0);
 
     canvas(move || {
         let mut p = Painter::new();
         let w = width.max(320.0);
         let h = height.max(320.0);
+        let grad_h = (h * 0.48).max(180.0);
 
-        // Soft layered atmospheric halos (zero harsh edges).
-        let halo_r1 = (w * 0.34).clamp(180.0, 460.0);
-        for (scale, alpha_mul) in [(1.0, 0.35), (0.68, 0.55), (0.40, 0.85)] {
-            p = p
-                .fill_color(with_alpha(glow_primary, glow_primary.a * alpha_mul))
-                .begin_path()
-                .arc(w * 0.78, h * 0.16, halo_r1 * scale, 0.0, TAU)
-                .fill();
-        }
+        let grad = CanvasGradient::linear(point(px(0.0), px(0.0)), point(px(0.0), px(grad_h)))
+            .add_color_stop(percentage(0.0), wash_top)
+            .add_color_stop(percentage(1.0), wash_clear);
 
-        let halo_r2 = (w * 0.28).clamp(150.0, 380.0);
-        for (scale, alpha_mul) in [(1.0, 0.35), (0.62, 0.60)] {
-            p = p
-                .fill_color(with_alpha(glow_secondary, glow_secondary.a * alpha_mul))
-                .begin_path()
-                .arc(w * 0.18, h * 0.86, halo_r2 * scale, 0.0, TAU)
-                .fill();
-        }
-
-        // Restrained architectural dot grid.
-        let spacing = 28.0_f32;
-        p = p.fill_color(dot_color);
-        let mut y = 18.0;
-        while y < h {
-            let mut x = 18.0;
-            while x < w {
-                p = p.begin_path().arc(x, y, 0.95, 0.0, TAU).fill();
-                x += spacing;
-            }
-            y += spacing;
-        }
-
+        p = p
+            .begin_path()
+            .rect(Bounds::new(
+                point(px(0.0), px(0.0)),
+                size(px(w), px(grad_h)),
+            ))
+            .fill_style(grad)
+            .fill();
         p
     })
     .absolute()
@@ -880,6 +880,7 @@ fn render_wizard_stage(
     snap: &OnboardingNshSnapshot,
     metrics: NshStageMetrics,
     ui: OnboardingUiSignals,
+    avatar_clock: AvatarLiveClock,
     theme: NshTheme,
     stage_motion: Motion,
     body_motion: Motion,
@@ -889,14 +890,14 @@ fn render_wizard_stage(
     let header = render_stepper_header(snap, theme, bridge.clone());
     let body_content = match snap.step {
         OnboardingNshStep::Welcome => {
-            steps::render_welcome_step(snap, metrics, theme, bridge.clone())
+            steps::render_welcome_step(snap, metrics, avatar_clock, theme, bridge.clone())
         }
         OnboardingNshStep::Appearance => {
             steps::render_appearance_step(snap, metrics, ui, theme, bridge.clone())
         }
         OnboardingNshStep::Agents => steps::render_agents_step(snap, ui, theme, bridge.clone()),
         OnboardingNshStep::Capabilities => {
-            steps::render_capabilities_step(snap, ui, theme, bridge.clone())
+            steps::render_capabilities_step(snap, ui, avatar_clock, theme, bridge.clone())
         }
         OnboardingNshStep::Launchpad => {
             steps::render_launchpad_step(snap, metrics, theme, bridge.clone())
@@ -905,12 +906,29 @@ fn render_wizard_stage(
     let footer = render_wizard_footer(snap, ui, theme, bridge.clone());
 
     let stage_bg = theme.canvas_bg;
-    let stage_border = with_alpha(theme.fg, if theme.dark { 0.095 } else { 0.11 });
+    let stage_border = with_alpha(theme.fg, if theme.dark { 0.095 } else { 0.105 });
     let footer_bg = mix_hsla(
         stage_bg,
         theme.surface_card,
-        if theme.dark { 0.45 } else { 0.55 },
+        if theme.dark { 0.30 } else { 0.42 },
     );
+
+    let center_vertically = matches!(
+        snap.step,
+        OnboardingNshStep::Welcome | OnboardingNshStep::Launchpad
+    );
+    let mut scroll_inner = view()
+        .w_full()
+        .min_h(px((metrics.stage_height - 134.0).max(180.0)))
+        .flex_col()
+        .px(px(metrics.pane_pad_x))
+        .pt(px(if center_vertically { 10.0 } else { 8.0 }))
+        .pb(px(16.0))
+        .bind_motion(&body_motion)
+        .child(body_content);
+    if center_vertically {
+        scroll_inner = scroll_inner.justify_center();
+    }
 
     let left_pane = view()
         .flex_1()
@@ -922,22 +940,16 @@ fn render_wizard_stage(
                 .w_full()
                 .flex_shrink_0()
                 .px(px(metrics.pane_pad_x))
-                .pt(px(20.0))
+                .pt(px(22.0))
                 .pb(px(12.0))
                 .child(header),
         )
         .child(
-            scroll().w_full().flex_1().min_h(px(0.0)).child(
-                view()
-                    .w_full()
-                    .min_h(px((metrics.stage_height - 132.0).max(180.0)))
-                    .flex_col()
-                    .justify_center()
-                    .px(px(metrics.pane_pad_x))
-                    .py(px(10.0))
-                    .bind_motion(&body_motion)
-                    .child(body_content),
-            ),
+            scroll()
+                .w_full()
+                .flex_1()
+                .min_h(px(0.0))
+                .child(scroll_inner),
         )
         .child(
             view()
@@ -952,11 +964,12 @@ fn render_wizard_stage(
         );
 
     let mut stage = view()
+        .relative()
         .w(px(metrics.stage_width))
         .max_w_full()
         .h(px(metrics.stage_height))
         .max_h_full()
-        .rounded(px(20.0))
+        .rounded(px(18.0))
         .bg(stage_bg)
         .border_1()
         .border_color(stage_border)
@@ -971,6 +984,7 @@ fn render_wizard_stage(
             snap,
             metrics.showcase_width,
             ui,
+            avatar_clock,
             theme,
             showcase_motion,
             bridge,
@@ -978,103 +992,90 @@ fn render_wizard_stage(
         stage = stage.child(showcase_pane);
     }
 
+    // Whisper-thin top inner specular rim in dark mode for crisp architectural depth.
+    if theme.dark {
+        stage = stage.child(
+            view()
+                .absolute()
+                .top(px(0.0))
+                .left(px(18.0))
+                .right(px(18.0))
+                .h(px(1.0))
+                .bg(with_alpha(theme.fg, 0.07))
+                .pointer_events(PointerEvents::None),
+        );
+    }
+
     stage.into_element()
 }
 
-/// Interactive pill-bar stepper header + quiet top-right Skip action.
+/// Architectural step progress rail paired with quiet interactive step labels
+/// and a restrained top-right Skip action (uses `theme.primary`, never blue).
 fn render_stepper_header(
     snap: &OnboardingNshSnapshot,
     theme: NshTheme,
     bridge: Arc<OnboardingNshBridge>,
 ) -> AnyElement {
     let locale = snap.locale;
-    let accent = theme.theme_accent();
     let active_step = snap.step;
-    let compact = snap.viewport_width_px < 560;
+    let compact = snap.viewport_width_px < 600;
 
-    let mut pills = view().flex_row().items_center().gap(px(5.0)).flex_wrap();
+    let mut rail = view().flex_row().items_center().gap(px(4.0));
     for candidate in OnboardingNshStep::ALL {
         let is_active = candidate == active_step;
         let is_done = candidate < active_step;
         let b_jump = bridge.clone();
-        let pill_bg = if is_active {
-            theme.status_pill_bg(accent)
+
+        let bar_color = if is_active {
+            theme.primary
         } else if is_done {
-            with_alpha(theme.fg, if theme.dark { 0.08 } else { 0.06 })
+            with_alpha(theme.fg, if theme.dark { 0.42 } else { 0.36 })
         } else {
-            with_alpha(theme.canvas_bg, 0.0)
-        };
-        let pill_hover = if is_active {
-            pill_bg
-        } else {
-            theme.surface_hover
-        };
-        let pill_border = if is_active {
-            with_alpha(accent, if theme.dark { 0.34 } else { 0.24 })
-        } else {
-            with_alpha(theme.canvas_bg, 0.0)
+            with_alpha(theme.fg, if theme.dark { 0.14 } else { 0.13 })
         };
 
-        let dot: AnyElement = if is_done {
-            view()
-                .size(px(14.0))
-                .rounded_full()
-                .bg(theme.status_pill_bg(theme.success))
-                .items_center()
-                .justify_center()
-                .child(svg(icons::check()).size(px(9.0)).text_color(theme.success))
-                .into_element()
+        let bar_w = if compact {
+            if is_active { 24.0 } else { 14.0 }
         } else if is_active {
-            view()
-                .size(px(7.0))
-                .rounded_full()
-                .bg(accent)
-                .into_element()
+            18.0
         } else {
-            view()
-                .size(px(6.0))
-                .rounded_full()
-                .bg(with_alpha(theme.fg_muted, 0.36))
-                .into_element()
+            10.0
         };
 
         let mut step_btn = button()
             .on_press(move || b_jump.send(OnboardingNshCommand::SetStep(candidate)))
             .flex_row()
             .items_center()
-            .gap(px(5.0))
-            .h(px(24.0))
-            .px(px(if is_active { 9.0 } else { 7.0 }))
-            .rounded_full()
-            .bg(pill_bg)
-            .border_1()
-            .border_color(pill_border)
-            .transition_all()
-            .duration(130.0)
+            .gap(px(5.5))
+            .h(px(26.0))
+            .px(px(if compact { 4.0 } else { 6.0 }))
+            .rounded(px(6.5))
+            .transition_colors()
+            .duration(120.0)
             .ease_out()
-            .hover(move |s| s.bg(pill_hover))
-            .child(dot);
+            .hover(move |s| s.bg(theme.surface_hover))
+            .child(view().w(px(bar_w)).h(px(3.0)).rounded_full().bg(bar_color));
 
         if is_active || !compact {
             step_btn = step_btn.child(
                 text(candidate.short_label(locale))
-                    .text_size(px(11.0))
+                    .text_size(px(11.5))
                     .font_weight(if is_active {
                         FontWeight::SEMIBOLD
                     } else {
                         FontWeight::MEDIUM
                     })
                     .text_color(if is_active {
-                        theme.capsule_active_fg()
+                        theme.fg
                     } else if is_done {
                         theme.fg_secondary
                     } else {
-                        theme.fg_muted
+                        with_alpha(theme.fg_muted, 0.78)
                     }),
             );
         }
 
-        pills = pills.child(step_btn);
+        rail = rail.child(step_btn);
     }
 
     let b_skip = bridge;
@@ -1091,7 +1092,7 @@ fn render_stepper_header(
         .items_center()
         .justify_between()
         .gap(px(10.0))
-        .child(pills)
+        .child(rail)
         .child(ghost_btn(
             skip_label,
             None,
@@ -1366,7 +1367,7 @@ fn render_language_popover_picker(
                     svg(icons::check())
                         .size(px(12.0))
                         .flex_shrink_0()
-                        .text_color(theme.theme_accent()),
+                        .text_color(theme.primary),
                 );
             }
             list = list.child(row);
@@ -1572,14 +1573,12 @@ fn render_proxy_modal(
                             view()
                                 .size(px(28.0))
                                 .rounded(px(8.0))
-                                .bg(theme.status_pill_bg(theme.theme_accent()))
+                                .bg(theme.tile_surface)
+                                .border_1()
+                                .border_color(theme.tile_border)
                                 .items_center()
                                 .justify_center()
-                                .child(
-                                    svg(icons::plug())
-                                        .size(px(14.0))
-                                        .text_color(theme.theme_accent()),
-                                ),
+                                .child(svg(icons::plug()).size(px(14.0)).text_color(theme.primary)),
                         )
                         .child(
                             text(locale.tr("Network proxy", "网络代理", "網路代理"))
@@ -1694,6 +1693,149 @@ fn render_proxy_modal(
 #[inline]
 pub(crate) fn sw_color(c: ThemeRgba) -> Hsla {
     to_hsla(c)
+}
+
+/// Multiplies an existing `Hsla` alpha cleanly so translucent hairline tokens
+/// (such as theme `border` at 10-15% alpha) stay subtle instead of jumping to
+/// solid opaque outlines.
+#[inline]
+pub(crate) fn scale_alpha(color: Hsla, factor: f32) -> Hsla {
+    with_alpha(color, color.a * factor)
+}
+
+/// Translucent wash derived from `theme.primary` (exact parity with legacy
+/// GPUI onboarding: neutral graphite/ivory on default themes, chromatic only
+/// on chromatic themes — never forced blue).
+#[inline]
+pub(crate) fn primary_wash(theme: NshTheme, dark_alpha: f32, light_alpha: f32) -> Hsla {
+    with_alpha(
+        theme.primary,
+        if theme.dark { dark_alpha } else { light_alpha },
+    )
+}
+
+/// Opaque surface tinted toward `theme.primary` for selected cards and active pills.
+#[inline]
+pub(crate) fn primary_tint(base: Hsla, theme: NshTheme, dark_t: f32, light_t: f32) -> Hsla {
+    mix_hsla(
+        base,
+        theme.primary,
+        if theme.dark { dark_t } else { light_t },
+    )
+}
+
+/// Hairline border derived from `theme.primary` for selected interactive cards.
+#[inline]
+pub(crate) fn primary_border(theme: NshTheme, dark_alpha: f32, light_alpha: f32) -> Hsla {
+    with_alpha(
+        theme.primary,
+        if theme.dark { dark_alpha } else { light_alpha },
+    )
+}
+
+/// Full-width concentric equal-segment control aligned to parent edges.
+pub(crate) fn full_width_segmented(
+    items: Vec<SegmentItem>,
+    active_index: usize,
+    on_card: bool,
+    height_px: f32,
+    theme: NshTheme,
+    on_select: impl Fn(usize) + 'static,
+) -> AnyElement {
+    let on_select = Arc::new(on_select);
+    let inner_h = (height_px - 4.0).max(20.0);
+    let inactive_hover = with_alpha(theme.fg, if theme.dark { 0.055 } else { 0.04 });
+    let active_bg = if theme.dark {
+        mix_hsla(theme.surface_tile, theme.fg, 0.06)
+    } else {
+        theme.canvas_bg
+    };
+    let active_border = with_alpha(theme.fg, if theme.dark { 0.09 } else { 0.08 });
+
+    let mut track = view()
+        .role(AccessibilityRole::Tablist)
+        .w_full()
+        .h(px(height_px))
+        .p(px(2.0))
+        .rounded(px(9.0))
+        .bg(theme.segmented_track(on_card))
+        .flex_row()
+        .items_center()
+        .gap(px(2.0));
+
+    for (idx, item) in items.into_iter().enumerate() {
+        let selected = idx == active_index;
+        let on_select = on_select.clone();
+        let fg = if selected { theme.fg } else { theme.fg_muted };
+
+        let mut seg = button()
+            .role(AccessibilityRole::Tab)
+            .selected(selected)
+            .on_press(move || on_select(idx))
+            .flex_1()
+            .min_w(px(0.0))
+            .h(px(inner_h))
+            .px(px(8.0))
+            .rounded(px(7.0))
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .gap(px(5.0))
+            .transition_colors()
+            .duration(110.0)
+            .ease_out();
+
+        if selected {
+            seg = seg
+                .bg(active_bg)
+                .border_1()
+                .border_color(active_border)
+                .shadow_sm();
+        } else {
+            seg = seg
+                .bg(with_alpha(theme.canvas_bg, 0.0))
+                .hover(move |s| s.bg(inactive_hover));
+        }
+
+        if let Some(ic) = item.icon {
+            seg = seg.child(svg(ic).size(px(13.0)).flex_shrink_0().text_color(fg));
+        }
+        seg = seg.child(
+            text(item.label)
+                .text_size(px(11.5))
+                .font_weight(if selected {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .text_color(fg)
+                .truncate(),
+        );
+
+        track = track.child(seg);
+    }
+
+    track.into_element()
+}
+
+/// Builds a curated volumetric 3D [`BotAvatar`] from a built-in gallery preset.
+pub(crate) fn demo_bot_avatar(
+    preset_id: &str,
+    color_override: Option<BotAvatarColor>,
+) -> BotAvatar {
+    if let Some(preset) = gallery_preset_by_id(preset_id) {
+        BotAvatar {
+            kind: BotAvatarKind::Silhouette { spec: preset.spec },
+            tile_color: color_override.unwrap_or(preset.default_color),
+            outfit: None,
+            revision: 1,
+        }
+    } else {
+        BotAvatar {
+            tile_color: color_override.unwrap_or(BotAvatarColor::Coral),
+            ..BotAvatar::default()
+        }
+    }
 }
 
 pub use wiring::{build_onboarding_nsh_palette, render_onboarding_nsh_overlay};

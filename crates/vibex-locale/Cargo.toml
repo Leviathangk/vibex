@@ -1,6 +1,6 @@
 [package]
 name = "vibex-locale"
-version = "0.2.1"
+version = "0.2.2"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -8,3 +8,6 @@ repository.workspace = true
 description = "The languages Vibex ships and the platform-neutral product copy table."
 
 [dependencies]
+
+[lib]
+doctest = false

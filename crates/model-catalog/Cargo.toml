@@ -1,6 +1,6 @@
 [package]
 name = "vibex-model-catalog"
-version = "0.2.1"
+version = "0.2.2"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -13,3 +13,6 @@ reqwest.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 vibex-core = { path = "../core" }
+
+[lib]
+doctest = false

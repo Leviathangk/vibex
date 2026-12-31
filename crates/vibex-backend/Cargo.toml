@@ -1,6 +1,6 @@
 [package]
 name = "vibex-backend"
-version = "0.2.1"
+version = "0.2.2"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -27,3 +27,6 @@ vibex-desktop-model = { path = "../desktop-model", optional = true }
 [dev-dependencies]
 serde_json.workspace = true
 tempfile = "3"
+
+[lib]
+doctest = false

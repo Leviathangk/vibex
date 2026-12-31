@@ -446,28 +446,100 @@ impl BotHandle {
 
     pub fn attach_cloud_assistants(&self, cloud: crate::CloudAssistantHandle) {
         let events = self.service.events.clone();
-        let service = Arc::clone(&self.service);
+        let service_wake = Arc::clone(&self.service);
+        let service_room = Arc::clone(&self.service);
         cloud.attach_callbacks(crate::CloudAssistantCallbacks {
             emit_bot_event: Arc::new(move |event| {
                 let _ = events.send(event);
             }),
             wake_bot_info_only: Arc::new(move |bot_id, session_id, prompt| {
-                let service = Arc::clone(&service);
+                let service = Arc::clone(&service_wake);
                 if let Ok(handle) = tokio::runtime::Handle::try_current() {
                     handle.spawn(async move {
                         let gate = service.session_dispatch_gate(&bot_id, &session_id);
                         let Ok(_permit) = gate.acquire_owned().await else {
                             return;
                         };
-                        let _ = service
+                        let room_id_opt = service
+                            .open()
+                            .ok()
+                            .and_then(|conn| {
+                                BotSessionRepository::get_by_session(&conn, &session_id)
+                                    .ok()
+                                    .flatten()
+                            })
+                            .and_then(|link| {
+                                link.external_ref
+                                    .as_deref()
+                                    .and_then(|r| r.strip_prefix("bot_room:"))
+                                    .map(str::trim)
+                                    .filter(|r| !r.is_empty())
+                                    .map(ToString::to_string)
+                            });
+                        let seq_before = service
+                            .open()
+                            .ok()
+                            .and_then(|conn| {
+                                TimelineRepository::fetch_before(&conn, &session_id, None, 1)
+                                    .ok()
+                                    .and_then(|page| page.items.last().map(|item| item.sequence))
+                            })
+                            .unwrap_or(0);
+                        let res = service
                             .send_bot_message(
                                 &bot_id,
-                                Some(session_id),
+                                Some(session_id.clone()),
                                 prompt,
                                 Vec::new(),
                                 "Cloud Assistant",
                                 "cloud_assistant_handoff_result",
                                 BotInputAuthority::InfoOnly,
+                            )
+                            .await;
+                        if let Some(room_id) = room_id_opt
+                            && let Ok(bot) = service.get_bot(&bot_id)
+                            && let Ok(items) = res
+                        {
+                            let reply =
+                                collect_room_turn_reply_from_items(items.iter()).or_else(|| {
+                                    service
+                                        .open()
+                                        .ok()
+                                        .and_then(|conn| {
+                                            TimelineRepository::fetch_before(
+                                                &conn,
+                                                &session_id,
+                                                None,
+                                                40,
+                                            )
+                                            .ok()
+                                        })
+                                        .and_then(|page| {
+                                            collect_room_turn_reply_from_items(
+                                                page.items
+                                                    .iter()
+                                                    .filter(|item| item.sequence > seq_before),
+                                            )
+                                        })
+                                });
+                            if let Some(reply_text) = reply {
+                                let _ = service
+                                    .settle_room_reply(&room_id, &bot, &reply_text, false, false)
+                                    .await;
+                            }
+                        }
+                    });
+                }
+            }),
+            deliver_room_handoff: Arc::new(move |room_id, handoff, full_reply_text| {
+                let service = Arc::clone(&service_room);
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        service
+                            .deliver_cloud_assistant_room_handoff(
+                                &room_id,
+                                &handoff,
+                                full_reply_text.as_deref(),
                             )
                             .await;
                     });
@@ -4939,7 +5011,50 @@ impl BotService {
             }
         }
         drop(conn);
+        self.normalize_legacy_bot_home_session_titles();
         self.cleanup_orphaned_bot_home_projects();
+    }
+
+    /// Normalizes legacy `"{bot_name} Home"` session titles in SQLite to just
+    /// the Bot's clean name so every surface (tray panel, usage statistics,
+    /// search, TUI, mobile, IM bindings) displays the Bot name directly.
+    fn normalize_legacy_bot_home_session_titles(&self) {
+        let Ok(conn) = self.open() else {
+            return;
+        };
+        let Ok(all_bots) = BotRepository::list(&conn, true) else {
+            return;
+        };
+        for bot in all_bots {
+            let bot_name = bot.name.trim();
+            if bot_name.is_empty() {
+                continue;
+            }
+            let Ok(links) = BotSessionRepository::list_by_bot(&conn, &bot.id) else {
+                continue;
+            };
+            for link in links {
+                if link.kind != BotSessionKind::Home {
+                    continue;
+                }
+                let Ok(Some(session)) = SessionRepository::get(&conn, &link.session_id) else {
+                    continue;
+                };
+                if session.deleted_at_ms.is_some() {
+                    continue;
+                }
+                let is_primary =
+                    link.is_home || bot.home_session_id.as_ref() == Some(&link.session_id);
+                let expected_legacy = format!("{bot_name} Home");
+                let needs_cleanup = session.title.trim().eq_ignore_ascii_case(&expected_legacy)
+                    || (is_primary
+                        && (session.title.trim().eq_ignore_ascii_case("home")
+                            || vibex_core::strip_legacy_bot_home_suffix(&session.title).is_some()));
+                if needs_cleanup && session.title != bot_name {
+                    let _ = SessionRepository::update_title(&conn, &link.session_id, bot_name);
+                }
+            }
+        }
     }
 
     /// Soft-deletes any active Bot `home` project/workspace/sessions under
@@ -5153,7 +5268,7 @@ impl BotService {
                 runtime: runtime_selection,
                 workspace_root: paths.home_dir.to_string_lossy().to_string(),
                 workspace_mode: WorkspaceMode::CurrentCheckout,
-                title: Some(format!("{name} Home")),
+                title: Some(name.clone()),
                 safety: Some(safety),
                 session_id: None,
                 defer_runtime_materialization: true,
@@ -5365,6 +5480,8 @@ impl BotService {
         })?;
         let paths = self.home_fs.paths_for_slug(&bot.slug);
 
+        let previous_name = bot.name.clone();
+        let mut name_changed = false;
         if let Some(name) = request.name {
             let trimmed = name.trim();
             if trimmed.is_empty() {
@@ -5373,7 +5490,10 @@ impl BotService {
                     "bot name must not be empty",
                 ));
             }
-            bot.name = trimmed.to_string();
+            if bot.name != trimmed {
+                name_changed = true;
+                bot.name = trimmed.to_string();
+            }
             self.home_fs.write_managed_agents_md(&paths, &bot.name)?;
         }
         if let Some(description) = request.description {
@@ -5432,6 +5552,32 @@ impl BotService {
         }
         bot.updated_at_ms = unix_timestamp_ms();
         BotRepository::update(&conn, &bot)?;
+        if name_changed && let Ok(links) = BotSessionRepository::list_by_bot(&conn, &bot.id) {
+            for link in links {
+                if link.kind != BotSessionKind::Home {
+                    continue;
+                }
+                let Ok(Some(session)) = SessionRepository::get(&conn, &link.session_id) else {
+                    continue;
+                };
+                if session.deleted_at_ms.is_some() {
+                    continue;
+                }
+                let is_primary =
+                    link.is_home || bot.home_session_id.as_ref() == Some(&link.session_id);
+                let had_default_title =
+                    vibex_core::is_default_bot_home_title(&session.title, &previous_name)
+                        || (is_primary
+                            && vibex_core::strip_legacy_bot_home_suffix(&session.title).is_some());
+                if had_default_title
+                    && session.title != bot.name
+                    && let Ok(updated_session) =
+                        SessionRepository::update_title(&conn, &link.session_id, &bot.name)
+                {
+                    self.manager.announce_created_session(&updated_session);
+                }
+            }
+        }
         if bot.backing_kind == vibex_core::BotBackingKind::CloudAssistant
             && let Some(ref account_id) = bot.cloud_assistant_account_id
             && let Some(cloud) = self.cloud_assistants()
@@ -5931,7 +6077,7 @@ impl BotService {
                 runtime,
                 workspace_root: paths.home_dir.to_string_lossy().to_string(),
                 workspace_mode: WorkspaceMode::CurrentCheckout,
-                title: Some(format!("{} Home", bot.name)),
+                title: Some(bot.name.clone()),
                 safety: Some(bot.safety.clone()),
                 session_id: None,
                 defer_runtime_materialization: true,
@@ -6610,7 +6756,10 @@ impl BotService {
             Ok(bot) => bot,
             Err(_) => return Ok(false),
         };
-        if bot.archived_at_ms.is_some() || bot.paused {
+        if bot.archived_at_ms.is_some()
+            || bot.paused
+            || bot.backing_kind == vibex_core::BotBackingKind::CloudAssistant
+        {
             self.invalidate_standby_for_bot_locked(&bot.id).await;
             return Ok(false);
         }
@@ -8665,6 +8814,20 @@ impl BotService {
                 .into_iter()
                 .filter_map(|rec| rec.linked_item_id.clone().map(|item_id| (item_id, rec)))
                 .collect();
+        let is_replyable_session = |sid: &VibexSessionId| -> bool {
+            match conn.query_row(
+                "SELECT archived_at_ms, deleted_at_ms FROM agent_sessions WHERE session_id = ?1",
+                rusqlite::params![sid.as_str()],
+                |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, Option<i64>>(1)?)),
+            ) {
+                Ok((archived_at_ms, deleted_at_ms)) => {
+                    archived_at_ms.is_none() && deleted_at_ms.is_none()
+                }
+                // Preserve compatibility with synthetic-ID unit tests that do not seed
+                // an `agent_sessions` row.
+                Err(_) => true,
+            }
+        };
         // 1. Open BotItems in NeedsYou status (respecting snooze/dismiss).
         for item in open_items {
             if item.status != BotItemStatus::NeedsYou || item.dismissed_at_ms.is_some() {
@@ -8681,10 +8844,15 @@ impl BotService {
             if mark == BotInboxMarkState::Cleared {
                 continue;
             }
-            let session_id = item
-                .origin_session_id
+            let question_sid = item.question.as_ref().and_then(|q| q.session_id.clone());
+            let session_id = question_sid
                 .clone()
+                .filter(&is_replyable_session)
+                .or_else(|| item.origin_session_id.clone().filter(&is_replyable_session))
+                .or_else(|| bot.home_session_id.clone().filter(&is_replyable_session))
                 .or_else(|| bot.home_session_id.clone())
+                .or_else(|| item.origin_session_id.clone())
+                .or(question_sid)
                 .unwrap_or_else(VibexSessionId::new);
             let title_trimmed = item.title.trim();
             let raw_prompt = item
@@ -9429,6 +9597,19 @@ impl BotService {
             ));
         }
         let mut conn = self.open()?;
+        let interactive_caller_session_id = origin_session_id.as_ref().and_then(|sid| {
+            BotSessionRepository::get_by_session(&conn, sid)
+                .ok()
+                .flatten()
+                .filter(|link| Self::is_interactive_bot_session_kind(link.kind))
+                .map(|_| sid.clone())
+        });
+        let mut question = question;
+        if let Some(q) = question.as_mut()
+            && q.session_id.is_none()
+        {
+            q.session_id = interactive_caller_session_id.clone();
+        }
         let item = if let Some(id) = item_id {
             let mut existing = BotItemRepository::get(&conn, &id)?.ok_or_else(|| {
                 VibexError::validation(
@@ -9445,6 +9626,23 @@ impl BotService {
                         bot_id.as_str()
                     ),
                 ));
+            }
+            if status == BotItemStatus::NeedsYou
+                && question.is_none()
+                && let Some(caller_sid) = interactive_caller_session_id.as_ref()
+                && existing
+                    .origin_session_id
+                    .as_ref()
+                    .is_some_and(|orig| orig != caller_sid)
+            {
+                question = Some(BotItemQuestion {
+                    prompt: String::new(),
+                    detail: None,
+                    session_id: Some(caller_sid.clone()),
+                    worker_session_id: None,
+                    approval_request_id: None,
+                    options: Vec::new(),
+                });
             }
             let prev_status = existing.status;
             let question_changed = existing.question != question;
@@ -10562,10 +10760,18 @@ impl BotService {
                         .iter()
                         .any(|id| delegation_ids.contains(id));
                 if matches_worker
-                    && let Some(origin_sid) = item.origin_session_id
-                    && is_live_bot_session(&origin_sid)
+                    && let Some(target_sid) = item
+                        .question
+                        .as_ref()
+                        .and_then(|q| q.session_id.as_ref())
+                        .filter(|sid| is_live_bot_session(sid))
+                        .or_else(|| {
+                            item.origin_session_id
+                                .as_ref()
+                                .filter(|sid| is_live_bot_session(sid))
+                        })
                 {
-                    return Some(origin_sid);
+                    return Some(target_sid.clone());
                 }
             }
         }
@@ -11553,7 +11759,7 @@ impl BotService {
                 }
                 let updated_trigger_json =
                     serde_json::to_value(&trigger).unwrap_or_else(|_| wait.trigger.clone());
-                {
+                let interactive_wait_session_id = {
                     let conn = self.open()?;
                     let transitioned = BotWaitRepository::set_status_and_trigger(
                         &conn,
@@ -11567,7 +11773,12 @@ impl BotService {
                     if let Some(updated) = BotWaitRepository::get(&conn, &wait.id)? {
                         self.emit(BotEvent::WaitUpdated { wait: updated });
                     }
-                }
+                    BotSessionRepository::get_by_session(&conn, &wait.session_id)
+                        .ok()
+                        .flatten()
+                        .filter(|link| Self::is_interactive_bot_session_kind(link.kind))
+                        .map(|_| wait.session_id.clone())
+                };
                 let pr_ref = BotPrRef {
                     repo: trigger.repo.clone(),
                     number: trigger.pr_number,
@@ -11579,6 +11790,7 @@ impl BotService {
                 let question = BotItemQuestion {
                     prompt: reason.clone(),
                     detail: (!detail.trim().is_empty()).then(|| detail.clone()),
+                    session_id: interactive_wait_session_id.clone(),
                     worker_session_id: trigger.worker_session_id.clone(),
                     approval_request_id: None,
                     options: Vec::new(),
@@ -11596,7 +11808,7 @@ impl BotService {
                         existing.dismissed_at_ms = None;
                         existing.snoozed_until_ms = None;
                         if existing.origin_session_id.is_none() {
-                            existing.origin_session_id = Some(wait.session_id.clone());
+                            existing.origin_session_id = interactive_wait_session_id.clone();
                         }
                         if let Some(delegation_id) = trigger.delegation_id.as_ref()
                             && !existing.linked_delegation_ids.contains(delegation_id)
@@ -11642,7 +11854,7 @@ impl BotService {
                             reason.clone(),
                             None,
                             BotItemStatus::NeedsYou,
-                            Some(wait.session_id.clone()),
+                            interactive_wait_session_id.clone(),
                             trigger.delegation_id.iter().cloned().collect(),
                             vec![pr_ref.clone()],
                             Some(question.clone()),
@@ -11656,7 +11868,7 @@ impl BotService {
                         reason.clone(),
                         None,
                         BotItemStatus::NeedsYou,
-                        Some(wait.session_id.clone()),
+                        interactive_wait_session_id,
                         trigger.delegation_id.iter().cloned().collect(),
                         vec![pr_ref.clone()],
                         Some(question.clone()),
@@ -14632,6 +14844,7 @@ impl BotService {
                         detail: redaction_warning
                             .clone()
                             .or_else(|| Some(draft_text.clone())),
+                        session_id: Some(peer_consult_session_id.clone()),
                         worker_session_id: None,
                         approval_request_id: None,
                         options: vec![
@@ -14836,6 +15049,7 @@ impl BotService {
             Some(BotItemQuestion {
                 prompt: question_prompt.trim().to_string(),
                 detail: Some(reason.trim().to_string()),
+                session_id: Some(session_id.clone()),
                 worker_session_id: None,
                 approval_request_id: None,
                 options: question_options,
@@ -15579,6 +15793,7 @@ impl BotService {
                         detail: redaction_warning
                             .clone()
                             .or_else(|| Some(draft_text.clone())),
+                        session_id: inbound.peer_consult_session_id.clone(),
                         worker_session_id: None,
                         approval_request_id: None,
                         options: vec![
@@ -15773,6 +15988,7 @@ impl BotService {
                             "Secret detected in consensus proposal for {consensus_peer_label}; review before sending"
                         ),
                         detail: Some(warning.clone()),
+                        session_id: Some(session_id.clone()),
                         worker_session_id: None,
                         approval_request_id: None,
                         options: vec![
@@ -15852,6 +16068,7 @@ impl BotService {
                     inbound.origin_instance_id
                 ),
                 detail: Some(proposal.summary.clone()),
+                session_id: Some(session_id.clone()),
                 worker_session_id: None,
                 approval_request_id: None,
                 options: vec!["Approve consensus".to_string(), "Decline".to_string()],
@@ -16231,6 +16448,7 @@ impl BotService {
                         origin
                     ),
                     detail: Some(synthesized.summary.clone()),
+                    session_id: inbound.peer_consult_session_id.clone(),
                     worker_session_id: None,
                     approval_request_id: None,
                     options: vec!["Approve consensus".to_string(), "Decline".to_string()],
@@ -18012,6 +18230,7 @@ impl BotService {
                         Some(BotItemQuestion {
                             prompt: request.message.trim().to_string(),
                             detail: None,
+                            session_id: None,
                             worker_session_id: None,
                             approval_request_id: None,
                             options: Vec::new(),
@@ -18524,6 +18743,7 @@ impl BotService {
                                 "Claim task handoff from {peer_label}? Work will execute locally under your Bot's authority only."
                             ),
                             detail: Some(request.message.trim().to_string()),
+                            session_id: None,
                             worker_session_id: None,
                             approval_request_id: None,
                             options: vec![
@@ -19207,6 +19427,13 @@ impl BotService {
         tripped
     }
 
+    const fn is_interactive_bot_session_kind(kind: BotSessionKind) -> bool {
+        matches!(
+            kind,
+            BotSessionKind::Home | BotSessionKind::Thread | BotSessionKind::ImThread
+        )
+    }
+
     fn mark_session_stalled(
         &self,
         session_id: &VibexSessionId,
@@ -19220,12 +19447,64 @@ impl BotService {
             return;
         };
         let summary = format_stalled_summary(reason, detail);
-        if let Ok(items) = BotItemRepository::list_by_bot(&conn, &link.bot_id, false)
-            && let Some(active) = items
+        let session_delegation_ids: HashSet<AgentDelegationId> =
+            AgentDelegationRepository::list_for_parent(&conn, session_id)
+                .unwrap_or_default()
                 .into_iter()
-                .find(|item| item.status == BotItemStatus::Working)
-        {
-            let _ = self.update_item_status(&active.id, BotItemStatus::NeedsYou, Some(summary));
+                .map(|d| d.id)
+                .collect();
+        let active = BotItemRepository::list_by_bot(&conn, &link.bot_id, false)
+            .ok()
+            .and_then(|items| {
+                let working: Vec<BotItem> = items
+                    .into_iter()
+                    .filter(|item| item.status == BotItemStatus::Working)
+                    .collect();
+                working
+                    .iter()
+                    .find(|item| {
+                        item.question.as_ref().and_then(|q| q.session_id.as_ref())
+                            == Some(session_id)
+                            || item.origin_session_id.as_ref() == Some(session_id)
+                            || item
+                                .linked_delegation_ids
+                                .iter()
+                                .any(|id| session_delegation_ids.contains(id))
+                    })
+                    .cloned()
+                    .or_else(|| {
+                        working.into_iter().find(|item| {
+                            item.origin_session_id.is_none()
+                                && item
+                                    .question
+                                    .as_ref()
+                                    .and_then(|q| q.session_id.as_ref())
+                                    .is_none()
+                        })
+                    })
+            });
+        drop(conn);
+        if let Some(active) = active {
+            let question_session_id =
+                Self::is_interactive_bot_session_kind(link.kind).then(|| session_id.clone());
+            let _ = self.upsert_item(
+                &link.bot_id,
+                Some(active.id),
+                active.title,
+                Some(summary.clone()),
+                BotItemStatus::NeedsYou,
+                question_session_id.clone(),
+                Vec::new(),
+                Vec::new(),
+                Some(BotItemQuestion {
+                    prompt: summary,
+                    detail: None,
+                    session_id: question_session_id,
+                    worker_session_id: None,
+                    approval_request_id: None,
+                    options: Vec::new(),
+                }),
+            );
         }
     }
 
@@ -19569,6 +19848,7 @@ impl BotService {
                             room_clone,
                             members_clone,
                             target_ref.bot_id,
+                            None,
                             sender_label_owned,
                             text_ref,
                             recent_transcript_ref,
@@ -19619,6 +19899,7 @@ impl BotService {
         room: BotRoomRecord,
         members: Vec<BotRoomMember>,
         target_bot_id: BotId,
+        speaker_bot_id: Option<BotId>,
         sender_label: String,
         text: String,
         recent_transcript: String,
@@ -19640,12 +19921,11 @@ impl BotService {
             self.dispatch_room_turn_for_cloud_assistant(
                 room,
                 target_bot,
+                speaker_bot_id,
                 sender_label,
                 text,
-                recent_transcript,
                 is_handoff,
                 initial_guard,
-                turn_tracker,
             )
             .await;
             return;
@@ -19716,7 +19996,7 @@ impl BotService {
             .map(|m| m.name.as_str())
             .unwrap_or("Lead");
         let mut room_rules = String::from(
-            "Writing @MemberName in your final reply automatically wakes that teammate to take the next turn in this room. Only write @MemberName when you want that teammate to reply next — do NOT put `@` in front of a teammate's name when merely referring to them. Do NOT call vibex_bot_message_peer for teammates in this room; group chat and DMs are isolated.",
+            "Writing @MemberName in your final reply automatically wakes that teammate to take the next turn in this room. Only write @MemberName when you want that teammate to reply next — do NOT put `@` in front of a teammate's name when merely referring to them. Do NOT call vibex_bot_message_peer or vibex_bot_handoff_cloud_assistant for teammates in this room; write @MemberName in your reply instead so group chat and DMs stay isolated.",
         );
         if allow_quiet {
             room_rules.push_str(
@@ -20073,15 +20353,12 @@ impl BotService {
         self: &Arc<Self>,
         room: BotRoomRecord,
         target_bot: BotRecord,
+        speaker_bot_id: Option<BotId>,
         sender_label: String,
         text: String,
-        recent_transcript: String,
         is_handoff: bool,
         mut initial_guard: Option<InitialTurnGuard>,
-        turn_tracker: Arc<RoomTurnTracker>,
     ) {
-        const ROOM_CLOUD_CONTEXT_MAX_BYTES: usize = 4096;
-
         let post_room_notice = |notice_text: String| {
             if let Ok(conn) = open_database(&self.db_path) {
                 let _ = BotRoomMessageRepository::insert(
@@ -20124,139 +20401,215 @@ impl BotService {
             return;
         };
 
-        // Bound context window to <= 4 KiB and run mandatory secret redaction gate.
-        let bounded_prompt = vibex_bot::truncate_utf8_bytes(text.trim(), 2048).to_string();
-        let bounded_context =
-            vibex_bot::truncate_utf8_bytes(recent_transcript.trim(), 1800).to_string();
-        let redaction =
-            vibex_bot::evaluate_cloud_handoff_redaction(&bounded_prompt, &bounded_context);
-
-        if redaction.redaction_warning || is_handoff {
-            let lead_session = self
-                .get_bot(&room.lead_bot_id)
-                .ok()
-                .and_then(|b| b.home_session_id)
-                .or_else(|| target_bot.home_session_id.clone());
-            if let Some(source_session_id) = lead_session {
-                let source_bot_id = (!is_handoff)
-                    .then(|| room.lead_bot_id.clone())
-                    .or_else(|| Some(room.lead_bot_id.clone()));
-                match cloud
-                    .initiate_handoff(
-                        source_bot_id,
-                        source_session_id,
-                        vibex_core::CloudAssistantHandoffOrigin::RoomTurn,
-                        target_bot.id.as_str(),
-                        format!("Room {}: @{}", room.title, target_bot.name),
-                        bounded_prompt.clone(),
-                        bounded_context.clone(),
-                        vibex_core::CloudAssistantHandoffConversationMode::NewIfSupported,
-                        None,
-                    )
-                    .await
-                {
-                    Ok(handoff)
-                        if handoff.phase
-                            == vibex_core::CloudAssistantHandoffPhase::AwaitingConsent =>
-                    {
-                        let notice = if redaction.redaction_warning {
-                            format!(
-                                "Blocked automatic send to @{}: potential secret or token detected. Review and approve in Needs you before sending to the cloud.",
-                                target_bot.name
-                            )
-                        } else {
-                            format!(
-                                "Waiting for owner confirmation in Needs you before sending room handoff to @{}.",
-                                target_bot.name
-                            )
-                        };
-                        post_room_notice(notice);
-                        if let Some(guard) = initial_guard.take() {
-                            let _ = guard.finish(false);
-                        }
-                        return;
-                    }
-                    Ok(_) => {
-                        post_room_notice(format!(
-                            "Delegated room request to @{}. Reply will arrive once the cloud turn settles.",
-                            target_bot.name
-                        ));
-                        if let Some(guard) = initial_guard.take() {
-                            let _ = guard.finish(false);
-                        }
-                        return;
-                    }
-                    Err(err) => {
-                        post_room_notice(format!(
-                            "Could not send room request to @{}: {}",
-                            target_bot.name, err.message
-                        ));
-                        if let Some(guard) = initial_guard.take() {
-                            let _ = guard.finish(false);
-                        }
-                        return;
-                    }
-                }
-            }
-            if redaction.redaction_warning {
-                post_room_notice(format!(
-                    "Blocked sending to @{}: potential secret or token detected in the room message.",
-                    target_bot.name
-                ));
-                if let Some(guard) = initial_guard.take() {
-                    let _ = guard.finish(false);
-                }
-                return;
-            }
-        }
-
-        self.emit(BotEvent::RoomReplyStreaming {
-            room_id: room.id.clone(),
-            bot_id: target_bot.id.clone(),
-            sender_label: target_bot.name.clone(),
-            text: String::new(),
-        });
-
+        // Bound prompt + newest-first non-system room context to <= 4 KiB total.
         let sender_display = if sender_label.trim().is_empty() {
             "User"
         } else {
             sender_label.as_str()
         };
-        let combined = if bounded_context.is_empty() {
-            format!(
-                "[Room: {} · From: {}]\n{}",
-                room.title, sender_display, bounded_prompt
-            )
+        let raw_prompt = text.trim();
+        let framed_prompt = if is_handoff {
+            format!("[From @{sender_display}]\n{raw_prompt}")
         } else {
-            format!(
-                "[Room: {} · Recent context]\n{}\n\n[Message from {}]\n{}",
-                room.title, bounded_context, sender_display, bounded_prompt
-            )
+            format!("[From {sender_display}]\n{raw_prompt}")
         };
-        let outbound_text =
-            vibex_bot::truncate_utf8_bytes(&combined, ROOM_CLOUD_CONTEXT_MAX_BYTES).to_string();
+        let bounded_prompt = vibex_bot::truncate_utf8_bytes(&framed_prompt, 2048).to_string();
+        let recent_history = self
+            .open()
+            .ok()
+            .and_then(|conn| BotRoomMessageRepository::list_by_room(&conn, &room.id, Some(12)).ok())
+            .unwrap_or_default();
+        let bounded_context = format_cloud_room_context(&recent_history, raw_prompt);
+        let redaction =
+            vibex_bot::evaluate_cloud_handoff_redaction(&bounded_prompt, &bounded_context);
+
+        let source_bot_id = if is_handoff {
+            speaker_bot_id.or_else(|| Some(room.lead_bot_id.clone()))
+        } else {
+            None
+        };
+        let source_origin = if is_handoff {
+            vibex_core::CloudAssistantHandoffOrigin::RoomTurn
+        } else {
+            vibex_core::CloudAssistantHandoffOrigin::OwnerDirect
+        };
+
+        let room_external_ref = format!("bot_room:{}", room.id);
+        let source_session_id = source_bot_id
+            .as_ref()
+            .or(Some(&room.lead_bot_id))
+            .and_then(|bid| {
+                self.open().ok().and_then(|conn| {
+                    BotSessionRepository::find_by_kind_and_external_ref(
+                        &conn,
+                        bid,
+                        BotSessionKind::Thread,
+                        &room_external_ref,
+                    )
+                    .ok()
+                    .flatten()
+                    .map(|link| link.session_id)
+                })
+            })
+            .or_else(|| target_bot.home_session_id.clone())
+            .or_else(|| {
+                self.get_bot(&room.lead_bot_id)
+                    .ok()
+                    .and_then(|b| b.home_session_id)
+            });
+
+        let Some(source_session_id) = source_session_id else {
+            post_room_notice(format!(
+                "Could not send room request to @{}: no session available to track handoff.",
+                target_bot.name
+            ));
+            if let Some(guard) = initial_guard.take() {
+                let _ = guard.finish(false);
+            }
+            return;
+        };
 
         match cloud
-            .dispatch_room_mention(&target_bot.id, &room.id, &room.title, outbound_text)
+            .initiate_room_handoff(
+                source_bot_id,
+                source_session_id,
+                room.id.clone(),
+                source_origin,
+                target_bot.id.as_str(),
+                format!("Room {}: @{}", room.title, target_bot.name),
+                bounded_prompt,
+                bounded_context,
+                vibex_core::CloudAssistantHandoffConversationMode::NewIfSupported,
+                None,
+            )
             .await
         {
-            Ok(reply_text) => {
-                // Cloud Assistant replies remain strictly advisory (`InfoOnly`):
-                // posted to the room timeline without auto-spawning privileged local handoffs.
-                let posted = self
-                    .settle_room_reply(&room.id, &target_bot, &reply_text, false, true)
-                    .await;
-                if let Some(guard) = initial_guard.take() {
-                    let _ = guard.finish(posted);
-                } else if posted {
-                    let _ = turn_tracker.record_spoke(&target_bot.id);
-                }
+            Ok(handoff)
+                if handoff.phase == vibex_core::CloudAssistantHandoffPhase::AwaitingConsent =>
+            {
+                let notice = if redaction.redaction_warning {
+                    format!(
+                        "Blocked automatic send to @{}: potential secret or token detected. Review and approve in Needs you before sending to the cloud.",
+                        target_bot.name
+                    )
+                } else {
+                    format!(
+                        "Waiting for owner confirmation in Needs you before sending room handoff to @{}.",
+                        target_bot.name
+                    )
+                };
+                post_room_notice(notice);
+            }
+            Ok(handoff) if handoff.phase == vibex_core::CloudAssistantHandoffPhase::Running => {
+                // `dispatch_handoff` already emitted `RoomReplyStreaming` for this room.
+                // Once the cloud turn settles (including after approvals or restarts),
+                // `deliver_cloud_assistant_room_handoff` posts the reply directly into this room.
+            }
+            Ok(_) => {
+                // Terminal outcomes (e.g., immediate send failure or busy conflict) have
+                // already been settled via `deliver_cloud_assistant_room_handoff`.
             }
             Err(err) => {
-                post_room_notice(format!("@{}: {}", target_bot.name, err.message));
-                if let Some(guard) = initial_guard.take() {
-                    let _ = guard.finish(false);
+                post_room_notice(format!(
+                    "Could not send room request to @{}: {}",
+                    target_bot.name, err.message
+                ));
+            }
+        }
+        if let Some(guard) = initial_guard.take() {
+            let _ = guard.finish(false);
+        }
+    }
+
+    async fn deliver_cloud_assistant_room_handoff(
+        &self,
+        room_id: &str,
+        handoff: &vibex_core::CloudAssistantHandoffRecord,
+        full_reply_text: Option<&str>,
+    ) {
+        let Ok(target_bot) = self.get_bot(&handoff.target_bot_id) else {
+            return;
+        };
+
+        let post_system_notice = |notice_text: String| {
+            if let Ok(conn) = open_database(&self.db_path)
+                && BotRoomRepository::get(&conn, room_id)
+                    .ok()
+                    .flatten()
+                    .is_some()
+            {
+                let _ = BotRoomMessageRepository::insert(
+                    &conn,
+                    &BotRoomMessage {
+                        id: format!("rmsg-{}", BotWaitId::new().as_str()),
+                        room_id: room_id.to_string(),
+                        sender_kind: BotRoomSenderKind::System,
+                        sender_bot_id: Some(target_bot.id.clone()),
+                        sender_instance_id: None,
+                        sender_label: target_bot.name.clone(),
+                        text: notice_text,
+                        routed_bot_ids: Vec::new(),
+                        created_at_ms: unix_timestamp_ms(),
+                    },
+                );
+            }
+            self.emit(BotEvent::RoomReplyCompleted {
+                room_id: room_id.to_string(),
+                bot_id: target_bot.id.clone(),
+            });
+            self.emit(BotEvent::BotUpdated {
+                bot: target_bot.clone(),
+            });
+        };
+
+        match handoff.phase {
+            vibex_core::CloudAssistantHandoffPhase::Completed => {
+                let reply = full_reply_text
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        handoff
+                            .result_summary
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    });
+                if let Some(reply_text) = reply {
+                    // Cloud Assistant replies remain strictly advisory (`InfoOnly`):
+                    // posted to the room timeline without auto-spawning privileged local handoffs.
+                    let _ = self
+                        .settle_room_reply(room_id, &target_bot, reply_text, false, true)
+                        .await;
+                } else {
+                    post_system_notice(format!(
+                        "@{} finished without returning a text reply.",
+                        target_bot.name
+                    ));
                 }
+            }
+            vibex_core::CloudAssistantHandoffPhase::Declined => {
+                post_system_notice(format!(
+                    "Request to @{} was declined by owner.",
+                    target_bot.name
+                ));
+            }
+            vibex_core::CloudAssistantHandoffPhase::Canceled => {
+                post_system_notice(format!("Request to @{} was canceled.", target_bot.name));
+            }
+            vibex_core::CloudAssistantHandoffPhase::Expired => {
+                post_system_notice(format!(
+                    "Request to @{} expired without a reply.",
+                    target_bot.name
+                ));
+            }
+            _ => {
+                let reason = handoff
+                    .failure_message
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("request failed");
+                post_system_notice(format!("@{}: {}", target_bot.name, reason));
             }
         }
     }
@@ -20787,6 +21140,7 @@ impl BotService {
                     Some(BotItemQuestion {
                         prompt: text.trim().to_string(),
                         detail: None,
+                        session_id: None,
                         worker_session_id: None,
                         approval_request_id: None,
                         options: Vec::new(),
@@ -21077,6 +21431,7 @@ impl BotService {
                         Some(BotItemQuestion {
                             prompt: format!("请在发送至互联群聊「{room_title}」前审阅草稿"),
                             detail: warning.clone().or_else(|| Some(draft_text.clone())),
+                            session_id: Some(target_session_id.clone()),
                             worker_session_id: None,
                             approval_request_id: None,
                             options: Vec::new(),
@@ -21255,6 +21610,7 @@ impl BotService {
             let room_id_owned = room_id.clone();
             let room_clone = room.clone();
             let members_clone = members.clone();
+            let sender_bot_id = speaker_bot_id.clone();
             let sender_name = speaker_name.clone();
             let handoff_text = reply_text.clone();
             let tracker_clone = Arc::clone(&turn_tracker);
@@ -21276,6 +21632,7 @@ impl BotService {
                             room_clone,
                             members_clone,
                             handoff_ref.bot_id,
+                            Some(sender_bot_id),
                             sender_name,
                             handoff_text,
                             transcript_clone,
@@ -22268,6 +22625,59 @@ fn format_room_transcript_lines(recent_history: &[BotRoomMessage]) -> String {
     format!("\n[Recent room messages]\n{lines}")
 }
 
+/// Builds a compact, newest-first bounded transcript for external Cloud
+/// Assistant room turns, omitting system notices and the triggering message
+/// itself so ancient room chatter never displaces the active discussion.
+fn format_cloud_room_context(recent_history: &[BotRoomMessage], triggering_text: &str) -> String {
+    const MAX_CLOUD_ROOM_CONTEXT_MESSAGES: usize = 6;
+    const MAX_CLOUD_ROOM_MESSAGE_CHARS: usize = 360;
+    const MAX_CLOUD_ROOM_CONTEXT_BYTES: usize = 1600;
+
+    let trigger_trimmed = triggering_text.trim();
+    let mut skipped_trigger = false;
+    let mut selected = Vec::new();
+    let mut total_bytes = 0usize;
+
+    for m in recent_history.iter().rev() {
+        if m.sender_kind == BotRoomSenderKind::System {
+            continue;
+        }
+        let snippet = m.text.trim();
+        if snippet.is_empty() {
+            continue;
+        }
+        if !skipped_trigger && !trigger_trimmed.is_empty() && snippet == trigger_trimmed {
+            skipped_trigger = true;
+            continue;
+        }
+        let body = if snippet.chars().count() > MAX_CLOUD_ROOM_MESSAGE_CHARS {
+            let head: String = snippet.chars().take(MAX_CLOUD_ROOM_MESSAGE_CHARS).collect();
+            format!("{head}…")
+        } else {
+            snippet.to_string()
+        };
+        let entry = format!("- {}: {}", m.sender_label, body.replace('\n', "\n  "));
+        let entry_bytes = entry.len() + usize::from(!selected.is_empty());
+        if total_bytes.saturating_add(entry_bytes) > MAX_CLOUD_ROOM_CONTEXT_BYTES {
+            if selected.is_empty() {
+                selected.push(
+                    vibex_bot::truncate_utf8_bytes(&entry, MAX_CLOUD_ROOM_CONTEXT_BYTES)
+                        .to_string(),
+                );
+            }
+            break;
+        }
+        total_bytes = total_bytes.saturating_add(entry_bytes);
+        selected.push(entry);
+        if selected.len() >= MAX_CLOUD_ROOM_CONTEXT_MESSAGES {
+            break;
+        }
+    }
+
+    selected.reverse();
+    selected.join("\n")
+}
+
 /// Detects provider rate-limit / quota-exhaustion errors and computes a target
 /// `QuotaResume` timestamp in epoch milliseconds.
 fn detect_quota_exhaustion(code: &str, message: &str, now_ms: i64) -> Option<(String, i64)> {
@@ -22891,6 +23301,7 @@ mod tests {
                 Some(BotItemQuestion {
                     prompt: "Ship to staging?".to_string(),
                     detail: Some("All checks passed.".to_string()),
+                    session_id: created.home_session_id.clone(),
                     worker_session_id: None,
                     approval_request_id: None,
                     options: vec!["Approve".to_string(), "Hold".to_string()],
@@ -23406,7 +23817,9 @@ mod tests {
         let handoff_item_id = handoff.item_id.expect("handoff item id");
 
         // 3. Dual stall breaker marks active Working item as NeedsYou with `failed(stalled)`
-        let reviewer_session_id = {
+        let reviewer_session_id = if let Some(sid) = reviewer.home_session_id.clone() {
+            sid
+        } else {
             let conn = bots.service.open().expect("open db");
             let (_project, workspace) =
                 WorkspaceRepository::get(&conn, &reviewer.home_workspace_id)
@@ -28653,6 +29066,7 @@ mod tests {
                 Some(BotItemQuestion {
                     prompt: "Proceed with cutover?".to_string(),
                     detail: None,
+                    session_id: None,
                     worker_session_id: None,
                     approval_request_id: None,
                     options: vec!["Proceed".to_string()],
@@ -33625,6 +34039,48 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cloud_assistant_bot_skips_standby_topic_prewarm() {
+        let MockDeliveryBotFixture {
+            _home,
+            bots,
+            mut bot,
+            ..
+        } = setup_mock_delivery_bot_fixture().await;
+
+        bot.backing_kind = vibex_core::BotBackingKind::CloudAssistant;
+        bot.default_runtime = None;
+        {
+            let conn = bots.service.open().expect("open db");
+            BotRepository::update(&conn, &bot).expect("persist cloud assistant backing kind");
+        }
+
+        let sessions_before = {
+            let conn = bots.service.open().expect("open db");
+            SessionRepository::list(&conn, true).unwrap().len()
+        };
+
+        assert!(
+            !bots
+                .prepare_standby_topic(&bot.id)
+                .await
+                .expect("cloud assistant prewarm returns Ok(false)"),
+            "cloud assistant bots must not pre-warm local ACP standby direct topics"
+        );
+
+        let conn = bots.service.open().expect("open db");
+        assert_eq!(
+            SessionRepository::list(&conn, true).unwrap().len(),
+            sessions_before,
+            "cloud assistant standby skip must not allocate a fallback local runtime session"
+        );
+        assert!(
+            BotSessionRepository::list_all_standby(&conn)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn standby_topic_health_check_rejects_stale_restart_required_and_missing_process() {
         use async_trait::async_trait;
         use vibex_agent::{
@@ -35103,6 +35559,7 @@ mod tests {
                 Some(BotItemQuestion {
                     prompt: "PR vibex-ai/vibex#90 CI still failing after 2 attempts".to_string(),
                     detail: Some(huge_log.clone()),
+                    session_id: None,
                     worker_session_id: None,
                     approval_request_id: None,
                     options: Vec::new(),
@@ -35125,6 +35582,7 @@ mod tests {
                 Some(BotItemQuestion {
                     prompt: "PR vibex-ai/vibex#91 CI still failing".to_string(),
                     detail: Some(huge_log),
+                    session_id: None,
                     worker_session_id: None,
                     approval_request_id: None,
                     options: Vec::new(),
@@ -37283,5 +37741,501 @@ mod tests {
         assert_eq!(reloaded.soul, "Updated calm engineering soul");
 
         let _ = runtime.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mark_session_stalled_only_escalates_items_owned_by_stalled_topic() {
+        let MockDeliveryBotFixture {
+            _home,
+            bots,
+            bot,
+            home_sid: topic_a_sid,
+            ..
+        } = setup_mock_delivery_bot_fixture().await;
+
+        let topic_b = bots
+            .create_direct_topic(&bot.id, Some("Topic B".to_string()))
+            .await
+            .expect("create topic B");
+
+        // 1. Topic A owns a Working item.
+        let item_a = bots
+            .upsert_item(
+                &bot.id,
+                None,
+                "Topic A active work".to_string(),
+                Some("Running in Topic A".to_string()),
+                BotItemStatus::Working,
+                Some(topic_a_sid.clone()),
+                Vec::new(),
+                Vec::new(),
+                None,
+            )
+            .expect("create Topic A working item");
+
+        // 2. Topic B stalls -> MUST NOT hijack Topic A's Working item.
+        assert_eq!(bots.record_stall_continuation(&topic_b.id, 0), None);
+        assert_eq!(
+            bots.record_stall_continuation(&topic_b.id, 0),
+            Some(BotStallReason::ZeroToolContinuations)
+        );
+        let items_after_b_stall = bots.list_items(&bot.id, true).expect("list items");
+        let item_a_after = items_after_b_stall
+            .iter()
+            .find(|i| i.id == item_a.id)
+            .expect("Topic A item exists");
+        assert_eq!(item_a_after.status, BotItemStatus::Working);
+        assert_eq!(item_a_after.origin_session_id, Some(topic_a_sid.clone()));
+        assert_eq!(item_a_after.question, None);
+
+        // 3. Topic B owns its own Working item -> stalling Topic B escalates only Topic B's item.
+        let item_b = bots
+            .upsert_item(
+                &bot.id,
+                None,
+                "Topic B active work".to_string(),
+                Some("Running in Topic B".to_string()),
+                BotItemStatus::Working,
+                Some(topic_b.id.clone()),
+                Vec::new(),
+                Vec::new(),
+                None,
+            )
+            .expect("create Topic B working item");
+
+        assert_eq!(bots.record_stall_error(&topic_b.id, "tool boom"), None);
+        assert_eq!(bots.record_stall_error(&topic_b.id, "tool boom"), None);
+        assert_eq!(
+            bots.record_stall_error(&topic_b.id, "tool boom"),
+            Some(BotStallReason::RepeatedIdenticalError)
+        );
+
+        let items_final = bots.list_items(&bot.id, true).expect("list items final");
+        let item_a_final = items_final
+            .iter()
+            .find(|i| i.id == item_a.id)
+            .expect("Topic A item final");
+        let item_b_final = items_final
+            .iter()
+            .find(|i| i.id == item_b.id)
+            .expect("Topic B item final");
+        assert_eq!(item_a_final.status, BotItemStatus::Working);
+        assert_eq!(item_a_final.origin_session_id, Some(topic_a_sid));
+        assert_eq!(item_b_final.status, BotItemStatus::NeedsYou);
+        assert_eq!(item_b_final.origin_session_id, Some(topic_b.id.clone()));
+        assert_eq!(
+            item_b_final
+                .question
+                .as_ref()
+                .and_then(|q| q.session_id.clone()),
+            Some(topic_b.id)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn resolve_managed_session_parent_topic_falls_back_to_live_origin_when_question_session_deleted()
+     {
+        let MockDeliveryBotFixture {
+            _home,
+            bots,
+            bot,
+            home_sid: topic_a_sid,
+            ..
+        } = setup_mock_delivery_bot_fixture().await;
+
+        let topic_b = bots
+            .create_direct_topic(&bot.id, Some("Deleted Asking Topic".to_string()))
+            .await
+            .expect("create topic B");
+        let worker_sid = VibexSessionId::new();
+
+        {
+            let mut conn = bots.service.open().expect("open db");
+            BotItemRepository::create(
+                &mut conn,
+                &bot.id,
+                "Worker escalation",
+                None,
+                BotItemStatus::NeedsYou,
+                Some(topic_a_sid.clone()),
+                Vec::new(),
+                Vec::new(),
+                Some(BotItemQuestion {
+                    prompt: "Worker needs help".to_string(),
+                    detail: None,
+                    session_id: Some(topic_b.id.clone()),
+                    worker_session_id: Some(worker_sid.clone()),
+                    approval_request_id: None,
+                    options: Vec::new(),
+                }),
+            )
+            .expect("create item with worker_session_id");
+
+            // While Topic B is live, worker parent resolves to Topic B (question.session_id).
+            assert_eq!(
+                BotService::resolve_managed_session_parent_topic(&conn, &bot, &worker_sid),
+                Some(topic_b.id.clone())
+            );
+
+            // Soft-delete Topic B -> must fall back cleanly to live origin_session_id (Topic A).
+            conn.execute(
+                "UPDATE agent_sessions SET deleted_at_ms = ?1 WHERE session_id = ?2",
+                rusqlite::params![unix_timestamp_ms(), topic_b.id.as_str()],
+            )
+            .expect("soft-delete topic B");
+
+            assert_eq!(
+                BotService::resolve_managed_session_parent_topic(&conn, &bot, &worker_sid),
+                Some(topic_a_sid)
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn collect_needs_you_skips_archived_and_deleted_asking_topic_and_attributes_live_fallback()
+     {
+        let MockDeliveryBotFixture {
+            _home,
+            bots,
+            bot,
+            home_sid,
+            ..
+        } = setup_mock_delivery_bot_fixture().await;
+
+        let topic_a = bots
+            .create_direct_topic(&bot.id, Some("Topic A".to_string()))
+            .await
+            .expect("create topic A");
+        let topic_b = bots
+            .create_direct_topic(&bot.id, Some("Topic B".to_string()))
+            .await
+            .expect("create topic B");
+
+        // 1. Topic A creates a waiting item, Topic B escalates it to NeedsYou.
+        let created = bots
+            .upsert_item(
+                &bot.id,
+                None,
+                "Approve cutover".to_string(),
+                Some("Waiting in Topic A".to_string()),
+                BotItemStatus::Waiting,
+                Some(topic_a.id.clone()),
+                Vec::new(),
+                Vec::new(),
+                None,
+            )
+            .expect("create item in Topic A");
+        bots.upsert_item(
+            &bot.id,
+            Some(created.id.clone()),
+            "Approve cutover".to_string(),
+            Some("Ready in Topic B".to_string()),
+            BotItemStatus::NeedsYou,
+            Some(topic_b.id.clone()),
+            Vec::new(),
+            Vec::new(),
+            Some(BotItemQuestion {
+                prompt: "Cut over now?".to_string(),
+                detail: None,
+                session_id: None,
+                worker_session_id: None,
+                approval_request_id: None,
+                options: vec!["Proceed".to_string()],
+            }),
+        )
+        .expect("escalate item in Topic B");
+
+        // Initially attributed to live Topic B.
+        let initial = bots.list_needs_you(Some(&bot.id)).expect("list needs_you");
+        assert_eq!(initial.len(), 1);
+        assert_eq!(initial[0].session_id, topic_b.id);
+
+        // 2. Archive Topic B -> must fall back to live Topic A (origin_session_id).
+        {
+            let conn = bots.service.open().expect("open db");
+            conn.execute(
+                "UPDATE agent_sessions SET archived_at_ms = ?1 WHERE session_id = ?2",
+                rusqlite::params![unix_timestamp_ms(), topic_b.id.as_str()],
+            )
+            .expect("archive topic B");
+        }
+        let after_archive_b = bots
+            .list_needs_you(Some(&bot.id))
+            .expect("list needs_you after archiving B");
+        assert_eq!(after_archive_b.len(), 1);
+        assert_eq!(after_archive_b[0].session_id, topic_a.id);
+
+        let topics_after_b = bots
+            .list_home_sessions(&bot.id)
+            .expect("list home sessions after archiving B");
+        let sum_a = topics_after_b
+            .iter()
+            .find(|t| t.session_id == topic_a.id)
+            .expect("Topic A summary");
+        let sum_b = topics_after_b
+            .iter()
+            .find(|t| t.session_id == topic_b.id)
+            .expect("Topic B summary");
+        assert_eq!(sum_a.pending_attention_count, 1);
+        assert_eq!(sum_b.pending_attention_count, 0);
+
+        // 3. Soft-delete Topic A -> must fall back to live home_sid (Main).
+        {
+            let conn = bots.service.open().expect("open db");
+            conn.execute(
+                "UPDATE agent_sessions SET deleted_at_ms = ?1 WHERE session_id = ?2",
+                rusqlite::params![unix_timestamp_ms(), topic_a.id.as_str()],
+            )
+            .expect("soft-delete topic A");
+        }
+        let after_delete_a = bots
+            .list_needs_you(Some(&bot.id))
+            .expect("list needs_you after deleting A");
+        assert_eq!(after_delete_a.len(), 1);
+        assert_eq!(after_delete_a[0].session_id, home_sid);
+
+        let topics_after_a = bots
+            .list_home_sessions(&bot.id)
+            .expect("list home sessions after deleting A");
+        let sum_home = topics_after_a
+            .iter()
+            .find(|t| t.session_id == home_sid)
+            .expect("Main summary");
+        assert_eq!(sum_home.pending_attention_count, 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn watch_pr_escalation_from_background_routine_does_not_stamp_question_session_id() {
+        use async_trait::async_trait;
+
+        struct RoutinePrFailureRunner;
+
+        #[async_trait]
+        impl vibex_forge::CliRunner for RoutinePrFailureRunner {
+            async fn run(
+                &self,
+                request: vibex_forge::CliRequest,
+            ) -> vibex_forge::ForgeResult<vibex_forge::CliOutput> {
+                if request.args.iter().any(|arg| arg == "--log-failed") {
+                    return Ok(vibex_forge::CliOutput {
+                        exit_code: Some(0),
+                        stdout: "FAIL tests::routine_pr_red".to_string(),
+                        stderr: String::new(),
+                        stdout_truncated: false,
+                        stderr_truncated: false,
+                    });
+                }
+                let check_node = serde_json::json!({
+                    "id": "chk_ci",
+                    "name": "CI",
+                    "status": "COMPLETED",
+                    "conclusion": "FAILURE",
+                    "checkSuite": {
+                        "workflowRun": {
+                            "databaseId": 500,
+                            "workflow": { "name": "CI" }
+                        }
+                    }
+                });
+                let commits = serde_json::json!({
+                    "totalCount": 1,
+                    "nodes": [{
+                        "commit": {
+                            "statusCheckRollup": {
+                                "state": "FAILURE",
+                                "contexts": {
+                                    "totalCount": 1,
+                                    "nodes": [check_node]
+                                }
+                            }
+                        }
+                    }]
+                });
+                let payload = serde_json::json!({
+                    "data": {
+                        "repository": {
+                            "pullRequest": {
+                                "number": 99,
+                                "title": "Routine PR watch",
+                                "state": "OPEN",
+                                "isDraft": false,
+                                "url": "https://github.com/vibex-ai/vibex/pull/99",
+                                "updatedAt": "2026-04-15T10:00:00Z",
+                                "headRefName": "feat/routine-pr",
+                                "headRefOid": "sha_routine_red",
+                                "baseRefName": "main",
+                                "isCrossRepository": false,
+                                "mergeable": "MERGEABLE",
+                                "additions": 5,
+                                "deletions": 1,
+                                "changedFiles": 1,
+                                "author": { "login": "owner" },
+                                "body": "",
+                                "labels": { "nodes": [] },
+                                "assignees": { "nodes": [] },
+                                "reviewRequests": { "nodes": [] },
+                                "comments": { "totalCount": 0, "nodes": [] },
+                                "reviews": { "nodes": [] },
+                                "reviewThreads": { "nodes": [] },
+                                "commits": commits
+                            }
+                        }
+                    }
+                });
+                Ok(vibex_forge::CliOutput {
+                    exit_code: Some(0),
+                    stdout: payload.to_string(),
+                    stderr: String::new(),
+                    stdout_truncated: false,
+                    stderr_truncated: false,
+                })
+            }
+        }
+
+        let MockDeliveryBotFixture {
+            _home,
+            bots,
+            bot,
+            home_sid: topic_a_sid,
+            ..
+        } = setup_mock_delivery_bot_fixture().await;
+
+        let forge = crate::forge::ForgeHandle::with_runner(
+            bots.service.db_path.clone(),
+            Arc::new(RoutinePrFailureRunner),
+            Arc::new(vibex_forge::RateLimitBreaker::new()),
+        );
+        bots.attach_forge(forge);
+
+        // 1. Topic A creates the work item.
+        let item = bots
+            .upsert_item(
+                &bot.id,
+                None,
+                "Ship PR #99".to_string(),
+                None,
+                BotItemStatus::Waiting,
+                Some(topic_a_sid.clone()),
+                Vec::new(),
+                Vec::new(),
+                None,
+            )
+            .expect("create item in Topic A");
+
+        // 2. Seed a hidden background RoutineRun session and attach a WatchPr wait to it.
+        let now = unix_timestamp_ms();
+        let routine_sid = VibexSessionId::new();
+        let wait_id = BotWaitId::new();
+        let trigger = BotPrWatchTrigger {
+            repo: "vibex-ai/vibex".to_string(),
+            pr_number: 99,
+            pr_url: Some("https://github.com/vibex-ai/vibex/pull/99".to_string()),
+            owner_login: "owner".to_string(),
+            worker_session_id: None,
+            delegation_id: None,
+            head_sha: Some("sha_routine_red".to_string()),
+            trusted_bot_logins: Vec::new(),
+            last_failed_head_sha: Some("sha_routine_red".to_string()),
+            last_failed_run_id: Some(500),
+            last_failed_fingerprint: Some("sha:sha_routine_red|run:500".to_string()),
+            expires_at_ms: Some(now - 1_000),
+        };
+        {
+            let conn = bots.service.open().expect("open db");
+            let home_session = SessionRepository::get(&conn, &topic_a_sid)
+                .expect("query home session")
+                .expect("home session exists");
+            SessionRepository::insert(
+                &conn,
+                &AgentSession {
+                    id: routine_sid.clone(),
+                    title: "PR monitor routine".to_string(),
+                    project_id: home_session.project_id,
+                    workspace_id: home_session.workspace_id,
+                    workspace_root: home_session.workspace_root,
+                    workspace_mode: WorkspaceMode::CurrentCheckout,
+                    agent_id: home_session.agent_id,
+                    transport: vibex_core::SessionTransport::Acp,
+                    terminal: None,
+                    tools: SessionToolSettings::default(),
+                    state: AgentSessionState::Idle,
+                    safety: vibex_core::AgentSessionSafety::workspace_write_ask_on_risk(),
+                    created_at_ms: now,
+                    updated_at_ms: now,
+                    last_message_at_ms: now,
+                    archived_at_ms: None,
+                    deleted_at_ms: None,
+                },
+            )
+            .expect("insert routine session");
+            BotSessionRepository::link(
+                &conn,
+                &BotSessionLink {
+                    bot_id: bot.id.clone(),
+                    session_id: routine_sid.clone(),
+                    kind: BotSessionKind::RoutineRun,
+                    external_ref: None,
+                    is_home: false,
+                    created_at_ms: now,
+                },
+            )
+            .expect("link routine session");
+            BotWaitRepository::insert(
+                &conn,
+                &BotWait {
+                    id: wait_id.clone(),
+                    bot_id: bot.id.clone(),
+                    session_id: routine_sid,
+                    item_id: Some(item.id.clone()),
+                    kind: BotWaitKind::WatchPr,
+                    trigger: serde_json::to_value(&trigger).unwrap(),
+                    prompt: "Watch PR #99".to_string(),
+                    attempt: 1,
+                    max_attempts: 2,
+                    due_at_ms: now - 1_000,
+                    status: BotWaitStatus::Pending,
+                    created_at_ms: now - 600_000,
+                    updated_at_ms: now - 60_000,
+                },
+            )
+            .expect("insert routine PR watch wait");
+        }
+
+        // 3. Escalate via poll_due_waits_at -> question.session_id must remain None and route to Topic A.
+        bots.service
+            .poll_due_waits_at(now)
+            .await
+            .expect("poll routine PR watch");
+
+        {
+            let conn = bots.service.open().expect("open db");
+            let persisted = BotItemRepository::get(&conn, &item.id)
+                .unwrap()
+                .expect("item persisted");
+            assert_eq!(persisted.status, BotItemStatus::NeedsYou);
+            assert_eq!(persisted.origin_session_id, Some(topic_a_sid.clone()));
+            assert_eq!(
+                persisted
+                    .question
+                    .as_ref()
+                    .expect("question populated")
+                    .session_id,
+                None,
+                "RoutineRun PR watch escalation must not stamp question.session_id"
+            );
+        }
+
+        let needs_you = bots.list_needs_you(Some(&bot.id)).expect("list needs_you");
+        assert_eq!(needs_you.len(), 1);
+        assert_eq!(needs_you[0].session_id, topic_a_sid);
+
+        let topics = bots
+            .list_home_sessions(&bot.id)
+            .expect("list home sessions");
+        let summary_a = topics
+            .iter()
+            .find(|t| t.session_id == topic_a_sid)
+            .expect("Topic A summary");
+        assert_eq!(summary_a.pending_attention_count, 1);
     }
 }

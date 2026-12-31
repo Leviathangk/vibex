@@ -250,6 +250,8 @@ pub enum Overlay {
     Approval { selected: usize },
     /// Pending Bot `Needs you` approvals and offer cards (`Alt+N`).
     BotNeedsYou(crate::bot::TuiNeedsYouOverlayState),
+    /// Multi-agent Workflows overlay (`Alt+W`).
+    Workflows(Box<crate::workflow::TuiWorkflowsOverlayState>),
     /// The pending elicitation form.
     ///
     /// The card is not a modal box in the middle of the screen: it is drawn in
@@ -1163,6 +1165,9 @@ pub struct App {
     pub navigation: CompactNavigation,
 
     pub agent: AgentWorkflowController,
+    /// Mirrors the host's `developer.workflows_beta` experimental toggle via
+    /// [`vibex_core::RemoteSidebarOrganizationSnapshot::workflows_enabled`].
+    pub workflows_enabled: bool,
     pub bots: Vec<vibex_core::BotRecord>,
     pub bot_needs_you: Vec<vibex_core::BotNeedsYouEntry>,
     pub dismissed_bot_offer_ids: std::collections::HashSet<String>,
@@ -2157,6 +2162,7 @@ impl App {
             shell: ShellKind::Wide,
             navigation,
             agent,
+            workflows_enabled: false,
             bots: Vec::new(),
             bot_needs_you: Vec::new(),
             dismissed_bot_offer_ids: std::collections::HashSet::new(),
@@ -3662,6 +3668,10 @@ impl App {
         &mut self,
         snapshot: &vibex_core::RemoteSidebarOrganizationSnapshot,
     ) -> bool {
+        self.workflows_enabled = snapshot.workflows_enabled;
+        if !self.workflows_enabled && matches!(self.overlay, Some(Overlay::Workflows(_))) {
+            self.overlay = None;
+        }
         // The auto-continue preferences travel with the tree but do not depend
         // on it: a reader who has switched a session on has said so whether or
         // not they have also arranged folders.
@@ -4875,6 +4885,7 @@ impl App {
             | Some(Overlay::Prompt { .. })
             | Some(Overlay::Approval { .. })
             | Some(Overlay::BotNeedsYou(_))
+            | Some(Overlay::Workflows(_))
             | Some(Overlay::RuntimePicker {
                 view: RuntimePickerView::Choices,
                 ..
@@ -6230,6 +6241,14 @@ impl App {
                 effects.push(Effect::PairingPublications);
             }
         }
+        if let Some(Overlay::Workflows(state)) = self.overlay.as_mut()
+            && state.tick_poll_due()
+        {
+            effects.push(Effect::RefreshWorkflows {
+                graph_id: state.selected_graph().map(|g| g.id.clone()),
+                run_id: state.selected_run().map(|r| r.id.clone()),
+            });
+        }
         // An install is watched rather than awaited: the authority answers the
         // request with nothing and changes the record when it is done, so the
         // client asks about the record until the authority stops working.
@@ -7424,10 +7443,13 @@ impl App {
     /// under its own cursor with the keys the row names.
     pub fn palette_entries(&self, query: &str) -> Vec<crate::view::PaletteListing> {
         let showing_a_session = self.page_shows_session();
+        let workflows_enabled = self.workflows_enabled;
         crate::view::palette_listings(query, self.strings)
             .into_iter()
             .filter(|listing| {
-                showing_a_session || listing.group != crate::view::PaletteGroup::Session
+                (showing_a_session || listing.group != crate::view::PaletteGroup::Session)
+                    && (workflows_enabled
+                        || listing.entry.intent != crate::action::Intent::OpenWorkflows)
             })
             .collect()
     }
@@ -8126,11 +8148,19 @@ impl App {
         (session.title == fallback || session.title == title).then_some(title)
     }
 
+    fn normalized_session_title(&self, session: &AgentSession) -> String {
+        if self.is_bot_session_record(session) {
+            vibex_core::resolve_bot_session_display_title(&session.title, "", true)
+        } else {
+            session.title.clone()
+        }
+    }
+
     /// The label a session row shows: its own title, or the name of the
     /// scheduled message it is waiting to send.
     pub fn session_row_title(&self, session: &AgentSession) -> String {
         self.pending_scheduled_session_title(session)
-            .unwrap_or_else(|| session.title.clone())
+            .unwrap_or_else(|| self.normalized_session_title(session))
     }
 
     /// Record the name a creation's first message gives its session.
@@ -8565,7 +8595,7 @@ impl App {
             .unwrap_or_default()
             .iter()
             .find(|session| &session.id == session_id)
-            .map(|session| session.title.clone())
+            .map(|session| self.normalized_session_title(session))
     }
 
     /// Whether one session has a turn running, by id.
@@ -10034,6 +10064,41 @@ pub enum Effect {
     /// Fetch all Bot statuses so pending `Needs you` items and approval offers
     /// stay fresh in the TUI status band and approval overlay.
     RefreshBotNeedsYou,
+    /// Load workflows, runs, and steps for `Overlay::Workflows`.
+    RefreshWorkflows {
+        graph_id: Option<vibex_core::AutomationGraphId>,
+        run_id: Option<vibex_core::AutomationRunId>,
+    },
+    /// Start or retry a workflow run from the TUI overlay.
+    StartWorkflowRun {
+        graph_id: vibex_core::AutomationGraphId,
+        input: Option<String>,
+        retry_from_run_id: Option<vibex_core::AutomationRunId>,
+    },
+    /// Cancel an active workflow run from the TUI overlay.
+    CancelWorkflowRun {
+        run_id: vibex_core::AutomationRunId,
+    },
+    /// Resume a waiting workflow run from the TUI overlay.
+    ResumeWorkflowRun {
+        run_id: vibex_core::AutomationRunId,
+        note: Option<String>,
+    },
+    /// Approve or deny a waiting workflow approval gate from the TUI overlay.
+    DecideWorkflowApproval {
+        run_id: vibex_core::AutomationRunId,
+        session_id: VibexSessionId,
+        permission_request_id: vibex_core::RequestId,
+        approve: bool,
+        note: Option<String>,
+    },
+    /// Create a starter multi-agent workflow template in the active workspace.
+    CreateWorkflowTemplate {
+        workspace_root: String,
+        workspace_mode: vibex_core::WorkspaceMode,
+        project_id: Option<vibex_core::ProjectId>,
+        workspace_id: Option<vibex_core::WorkspaceId>,
+    },
     /// Approve a pending Bot `Needs you` entry, offer card, or colleague peer decision (`a`).
     ApproveBotNeedsYou {
         bot_id: vibex_core::BotId,
@@ -10527,6 +10592,12 @@ impl Effect {
             Effect::ListSessions { .. } => "sessions",
             Effect::ListBots => "bots",
             Effect::RefreshBotNeedsYou => "bot_needs_you",
+            Effect::RefreshWorkflows { .. } => "workflows_refresh",
+            Effect::StartWorkflowRun { .. } => "workflow_start",
+            Effect::CancelWorkflowRun { .. } => "workflow_cancel",
+            Effect::ResumeWorkflowRun { .. } => "workflow_resume",
+            Effect::DecideWorkflowApproval { .. } => "workflow_approval",
+            Effect::CreateWorkflowTemplate { .. } => "workflow_create",
             Effect::ApproveBotNeedsYou { .. } => "bot_needs_you_approve",
             Effect::DismissBotNeedsYou { .. } => "bot_needs_you_dismiss",
             Effect::LoadSessionTree { .. } => "session_tree",

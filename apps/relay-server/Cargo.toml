@@ -1,6 +1,6 @@
 [package]
 name = "vibex-relay-server"
-version = "0.2.1"
+version = "0.2.2"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -22,3 +22,11 @@ vibex-core = { path = "../../crates/core" }
 tempfile = "3"
 tokio-tungstenite.workspace = true
 tower.workspace = true
+
+[lib]
+doctest = false
+
+[[bin]]
+name = "vibex-relay-server"
+path = "src/main.rs"
+test = false

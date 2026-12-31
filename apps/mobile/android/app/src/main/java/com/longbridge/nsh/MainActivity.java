@@ -35,6 +35,7 @@ public final class MainActivity extends Activity {
     private static final int SCAN_REQUEST = 42;
     private static final int CAMERA_REQUEST = 43;
     private static final int CAMERA_PERMISSION_REQUEST = 44;
+    private static final int NOTIFICATION_PERMISSION_REQUEST = 45;
     private static final int TABLET_MIN_SMALLEST_WIDTH_DP = 600;
     private static final int HTML_SHEET_WIDE_BREAKPOINT_DP = 680;
     private static final int HTML_SHEET_MAX_WIDTH_DP = 720;
@@ -85,10 +86,13 @@ public final class MainActivity extends Activity {
                     voiceInput.start(MainActivity.this, false);
                 } else if (request == 10) {
                     ai.vibex.mobile.live.LiveActivityPlatform.openPromotionSettings(
-                            MainActivity.this);
+                            MainActivity.this, NOTIFICATION_PERMISSION_REQUEST);
                 } else if (request == 11) {
                     ai.vibex.mobile.live.LiveActivityPlatform.openBackgroundKeepaliveSettings(
                             MainActivity.this);
+                } else if (request == 12) {
+                    ai.vibex.mobile.live.LiveActivityPlatform.requestNotificationPermission(
+                            MainActivity.this, NOTIFICATION_PERMISSION_REQUEST);
                 }
             }
             String updateUrl = NativeHost.nativeTakeUpdateUrl();
@@ -820,6 +824,10 @@ public final class MainActivity extends Activity {
             }
             return;
         }
+        if (requestCode == NOTIFICATION_PERMISSION_REQUEST) {
+            ai.vibex.mobile.live.LiveActivityPlatform.reportSystemStatus(this);
+            return;
+        }
         if (requestCode == ai.vibex.mobile.VoiceInputController.AUDIO_PERMISSION_REQUEST) {
             boolean granted = results.length > 0
                     && results[0] == android.content.pm.PackageManager.PERMISSION_GRANTED;
@@ -853,6 +861,7 @@ public final class MainActivity extends Activity {
         super.onConfigurationChanged(config);
         syncOrientationForScreenSize(config);
         DevActivity.systemBars(this);
+        ai.vibex.mobile.live.LiveActivityController.onConfigurationChanged();
         // A change the running activity does take (the window resized, the
         // appearance switched): the bars are this activity's to redraw, and
         // the view has to apply them again.

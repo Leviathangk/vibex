@@ -93,11 +93,11 @@ use vibex_core::{
     AgentAuthContextMutationResult, AgentAuthContextRefreshModelsRequest,
     AgentAuthContextVerifyRequest, AgentAuthenticateRequest, AgentAuthenticateResult,
     AgentAuthenticationCancelRequest, AgentId, AgentLogoutRequest, AgentRuntimeKind, AgentSession,
-    AgentTimelineDisplaySettings, AgentTokenUsage, FetchTimelineRequest, McpAppBridgeRequest,
-    McpAppBridgeResponse, OpenWorkspaceRequest, ProjectId, ProjectRecord, ProviderProfileId,
-    TerminalCreateRequest, TerminalId, TerminalSession, TerminalSwitchShellRequest, TimelinePage,
-    TimelinePayload, VibexError, VibexResult, VibexSessionId, WorkspaceId, WorkspaceMode,
-    WorkspaceRecord, unix_timestamp_ms,
+    AgentSessionTurnTokenUsage, AgentTimelineDisplaySettings, AgentTokenUsage,
+    FetchTimelineRequest, McpAppBridgeRequest, McpAppBridgeResponse, OpenWorkspaceRequest,
+    ProjectId, ProjectRecord, ProviderProfileId, TerminalCreateRequest, TerminalId,
+    TerminalSession, TerminalSwitchShellRequest, TimelinePage, TimelinePayload, VibexError,
+    VibexResult, VibexSessionId, WorkspaceId, WorkspaceMode, WorkspaceRecord, unix_timestamp_ms,
 };
 use vibex_db::{
     TerminalSessionRepository, WorkspaceRepository, apply_migrations, default_database_path,
@@ -2351,6 +2351,9 @@ impl vibex_remote::RemoteManagementSnapshotSource for ManagementSnapshotSource {
         policy.token_limit = request.token_limit;
         policy.account_limits = request.account_limits;
         policy.translate = request.translate;
+        if let Some(user_agent_mode) = request.user_agent_mode {
+            policy.user_agent_mode = user_agent_mode;
+        }
         policy.error_rate_warn_percent = request.error_rate_warn_percent;
         policy.latency_warn_ms = request.latency_warn_ms;
         policy.default_connect_timeout_ms = request.default_connect_timeout_ms;
@@ -5176,6 +5179,7 @@ impl ScheduledHandle {
 pub struct AutomationHandle {
     db_path: PathBuf,
     manager: Arc<AgentManager>,
+    tokio_handle: tokio::runtime::Handle,
     mutation_guard: ManagementMutationGuard,
 }
 
@@ -6064,6 +6068,12 @@ impl DesktopRuntime {
                 }
             }
         }
+        let automation_handle = AutomationHandle {
+            db_path: db_path.clone(),
+            manager: manager.clone(),
+            tokio_handle: tokio::runtime::Handle::current(),
+            mutation_guard: ManagementMutationGuard::default(),
+        };
         let remote_dispatcher = remote_dispatcher
             // The same service the desktop writes through, listeners and all.
             // Without this a paired client's Provider write lands in the
@@ -6139,11 +6149,7 @@ impl DesktopRuntime {
                 computer_source_cell = cell;
                 Arc::new(source)
             })
-            .with_automation_source(Arc::new(AutomationSource::new(AutomationHandle {
-                db_path: db_path.clone(),
-                manager: manager.clone(),
-                mutation_guard: ManagementMutationGuard::default(),
-            })))
+            .with_automation_source(Arc::new(AutomationSource::new(automation_handle.clone())))
             .with_agent_runtime_probe_source(Arc::new(providers.clone()))
             .with_agent_usage_source(Arc::new(AgentUsageSource {
                 usage: usage.clone(),
@@ -6334,11 +6340,6 @@ impl DesktopRuntime {
         };
         let scheduled_handle = ScheduledHandle {
             db_path: db_path.clone(),
-            mutation_guard: ManagementMutationGuard::default(),
-        };
-        let automation_handle = AutomationHandle {
-            db_path: db_path.clone(),
-            manager: manager.clone(),
             mutation_guard: ManagementMutationGuard::default(),
         };
         let operator = OperatorRuntimeController::new(
@@ -8041,12 +8042,17 @@ impl DesktopRuntime {
                             && (!item.linked_pr_refs.is_empty()
                                 || !item.linked_issue_refs.is_empty()) =>
                     {
-                        let session_id = item.origin_session_id.clone().or_else(|| {
-                            bots_for_im_items
-                                .get_bot(&item.bot_id)
-                                .ok()
-                                .and_then(|bot| bot.home_session_id)
-                        });
+                        let session_id = item
+                            .question
+                            .as_ref()
+                            .and_then(|q| q.session_id.clone())
+                            .or_else(|| item.origin_session_id.clone())
+                            .or_else(|| {
+                                bots_for_im_items
+                                    .get_bot(&item.bot_id)
+                                    .ok()
+                                    .and_then(|bot| bot.home_session_id)
+                            });
                         if let Some(session_id) = session_id {
                             let summary = item
                                 .question
@@ -9395,6 +9401,13 @@ impl DesktopRuntime {
         ))
     }
 
+    pub fn agent_session_turn_token_usage(
+        &self,
+        session_id: &VibexSessionId,
+    ) -> VibexResult<Vec<AgentSessionTurnTokenUsage>> {
+        self.usage.session_turn_token_usage(session_id)
+    }
+
     pub fn workspace(&self) -> WorkspaceHandle {
         self.workspace.clone()
     }
@@ -10095,6 +10108,7 @@ pub(crate) fn merge_token_usage_snapshots(
     if live.context_window_size_tokens.is_some() {
         usage.context_window_size_tokens = live.context_window_size_tokens;
     }
+    usage.active_turn = live.active_turn;
     Some(usage)
 }
 
@@ -10125,6 +10139,22 @@ impl RemoteAgentUsageSource for AgentUsageSource {
             persisted,
             attachment.and_then(|attachment| attachment.usage),
         ))
+    }
+
+    async fn session_turn_token_usage(
+        &self,
+        session_id: &vibex_core::VibexSessionId,
+    ) -> VibexResult<Vec<AgentSessionTurnTokenUsage>> {
+        let usage = self.usage.clone();
+        let session_id = session_id.clone();
+        tokio::task::spawn_blocking(move || usage.session_turn_token_usage(&session_id))
+            .await
+            .map_err(|_| {
+                VibexError::process(
+                    "agent_turn_usage_query_task_failed",
+                    "Agent turn usage query task did not complete",
+                )
+            })?
     }
 
     async fn usage_statistics(

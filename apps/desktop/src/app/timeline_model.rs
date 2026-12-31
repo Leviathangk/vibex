@@ -414,6 +414,7 @@ pub(in crate::app) fn clear_remembered_workbench_layout(state: &mut DesktopUiSta
     state.workbench.sidebar_width = defaults.sidebar_width;
     state.workbench.preview_width = defaults.preview_width;
     state.workbench.right_rail_width = defaults.right_rail_width;
+    state.workbench.repo_hub.list_pane_width = None;
     state.preview = vibex_desktop_model::PreviewUiState {
         editor_recovery,
         ..vibex_desktop_model::PreviewUiState::default()
@@ -4699,6 +4700,8 @@ impl SessionView {
             timeline: TimelineModel::default(),
             runtime_selection: None,
             token_usage: None,
+            session_turn_usage: Rc::new(Vec::new()),
+            session_turn_usage_map: HashMap::new(),
             agent_generation_stats: None,
             agent_loading: true,
             agent_error: None,
@@ -4945,6 +4948,7 @@ impl SessionView {
         self.timeline_pending_turn_heights.clear();
         self.conversation_turns_cache = Rc::new(Vec::new());
         self.conversation_turns_cache_key = None;
+        self.session_turn_usage_map.clear();
         self.conversation_turns_summary = ConversationTurnsSummary::default();
         self.streaming_row_state = None;
         *self.conversation_turns_render_cache.borrow_mut() = Rc::new(Vec::new());

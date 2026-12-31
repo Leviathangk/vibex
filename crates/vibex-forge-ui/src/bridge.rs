@@ -17,7 +17,7 @@ use vibex_core::{
     RedactedLogTail, RepoAutomationPolicy, RepoStewardBinding, ReviewEvent, StewardAuthIdentity,
     VibexSessionId, WorkspaceId,
 };
-use vibex_ui::{RepoHubTab, StewardPendingOffer};
+use vibex_ui::{RepoHubTab, StewardActivityFilter, StewardPendingOffer};
 
 pub const DEFAULT_LIST_PANE_WIDTH: f32 = 324.0;
 pub const MIN_LIST_PANE_WIDTH: f32 = 260.0;
@@ -208,6 +208,15 @@ pub enum PrQuickFilter {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CiStatusFilter {
+    #[default]
+    All,
+    Failing,
+    Passing,
+    Running,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CreateComposerMode {
     #[default]
     None,
@@ -272,6 +281,11 @@ pub struct ForgeHubSnapshot {
     pub now_ms: i64,
 
     pub workspace_id: Option<WorkspaceId>,
+    /// Canonical dropdown option ID corresponding to [`Self::workspace_id`].
+    /// When Repo Hub is opened from a worktree session, `workspace_id` keeps
+    /// the worktree ID for branch-aware actions while `active_workspace_option_id`
+    /// points to that project's canonical entry in `available_workspaces`.
+    pub active_workspace_option_id: Option<WorkspaceId>,
     pub available_workspaces: Vec<ForgeHubWorkspaceOption>,
     pub all_projects_scope: bool,
     pub readiness: Option<ForgeReadiness>,
@@ -315,6 +329,8 @@ pub struct ForgeHubSnapshot {
     pub ci_runs: Vec<ForgeWorkflowRun>,
     pub ci_workflows: Vec<ForgeWorkflowDefinition>,
     pub selected_ci_run_id: Option<u64>,
+    pub ci_status_filter: CiStatusFilter,
+    pub ci_workflow_filter: Option<String>,
     pub selected_ci_jobs: Vec<ForgeCiJob>,
     pub selected_log_tail: Option<RedactedLogTail>,
     pub ci_triage_running: bool,
@@ -357,6 +373,8 @@ pub struct ForgeHubSnapshot {
     pub github_app_error: Option<String>,
     pub steward_loading: bool,
     pub steward_saving: bool,
+    pub steward_activity_filter: StewardActivityFilter,
+    pub list_pane_width: f32,
 
     pub create_mode: CreateComposerMode,
     pub ai_review_running: bool,
@@ -378,6 +396,7 @@ impl Default for ForgeHubSnapshot {
             appearance: ForgeHubAppearance::default(),
             now_ms: 0,
             workspace_id: None,
+            active_workspace_option_id: None,
             available_workspaces: Vec::new(),
             all_projects_scope: false,
             readiness: None,
@@ -417,6 +436,8 @@ impl Default for ForgeHubSnapshot {
             ci_runs: Vec::new(),
             ci_workflows: Vec::new(),
             selected_ci_run_id: None,
+            ci_status_filter: CiStatusFilter::All,
+            ci_workflow_filter: None,
             selected_ci_jobs: Vec::new(),
             selected_log_tail: None,
             ci_triage_running: false,
@@ -455,6 +476,8 @@ impl Default for ForgeHubSnapshot {
             github_app_error: None,
             steward_loading: false,
             steward_saving: false,
+            steward_activity_filter: StewardActivityFilter::All,
+            list_pane_width: DEFAULT_LIST_PANE_WIDTH,
             create_mode: CreateComposerMode::None,
             ai_review_running: false,
             ai_draft_running: false,
@@ -462,6 +485,17 @@ impl Default for ForgeHubSnapshot {
             pending_merge: None,
             pending_fork_preview: None,
         }
+    }
+}
+
+impl ForgeHubSnapshot {
+    /// Returns the workspace ID that should match against
+    /// [`Self::available_workspaces`] for header labels and dropdown selection
+    /// highlights.
+    pub fn selected_workspace_option_id(&self) -> Option<&WorkspaceId> {
+        self.active_workspace_option_id
+            .as_ref()
+            .or(self.workspace_id.as_ref())
     }
 }
 
@@ -555,6 +589,9 @@ pub enum ForgeHubCommand {
     DispatchSelectedIssueToBot,
 
     SelectCiRun(u64),
+    SetCiStatusFilter(CiStatusFilter),
+    SetCiWorkflowFilter(Option<String>),
+    ResetCiFilters,
     LoadFailedCiLog {
         run_id: u64,
         repo: Option<ForgeRepoRef>,
@@ -675,6 +712,8 @@ pub enum ForgeHubCommand {
         offer_id: String,
     },
     OpenLinkedSession(VibexSessionId),
+    SetStewardActivityFilter(StewardActivityFilter),
+    SetListPaneWidth(f32),
 
     OpenCreateModal(CreateComposerMode),
     CloseCreateModal,

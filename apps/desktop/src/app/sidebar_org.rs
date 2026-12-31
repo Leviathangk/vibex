@@ -1215,6 +1215,7 @@ impl VibexWorkbench {
         };
         snapshot.vibex_bot_enabled = self.ui_state.bot_sidebar.enabled;
         snapshot.repo_hub_enabled = true;
+        snapshot.workflows_enabled = self.ui_state.developer.workflows_beta;
         if matches!(outcome, SidebarMutationOutcome::Applied(_))
             && self
                 .sidebar_mirrors
@@ -2293,6 +2294,7 @@ impl VibexWorkbench {
                 let mut snapshot = self.sidebar_organization_view_for(authority).to_remote();
                 snapshot.vibex_bot_enabled = self.ui_state.bot_sidebar.enabled;
                 snapshot.repo_hub_enabled = true;
+                snapshot.workflows_enabled = self.ui_state.developer.workflows_beta;
                 request.respond(Ok(snapshot));
             }
             SidebarOrganizationRequest::Mutate {
@@ -2480,6 +2482,7 @@ impl VibexWorkbench {
                             self.sidebar_organization_view_for(authority).to_remote();
                         snapshot.vibex_bot_enabled = self.ui_state.bot_sidebar.enabled;
                         snapshot.repo_hub_enabled = true;
+                        snapshot.workflows_enabled = self.ui_state.developer.workflows_beta;
                         if self
                             .sidebar_mirrors
                             .update_organization(LOCAL_RUNTIME_ID, snapshot.clone())
@@ -2496,6 +2499,7 @@ impl VibexWorkbench {
                             self.sidebar_organization_view_for(authority).to_remote();
                         snapshot.vibex_bot_enabled = self.ui_state.bot_sidebar.enabled;
                         snapshot.repo_hub_enabled = true;
+                        snapshot.workflows_enabled = self.ui_state.developer.workflows_beta;
                         request.respond(Ok(snapshot));
                     }
                     Err(rejection) => request.respond(Err(sidebar_mutation_error(rejection))),
@@ -2960,6 +2964,7 @@ impl VibexWorkbench {
                             self.sidebar_organization_view_for(authority).to_remote();
                         snapshot.vibex_bot_enabled = self.ui_state.bot_sidebar.enabled;
                         snapshot.repo_hub_enabled = true;
+                        snapshot.workflows_enabled = self.ui_state.developer.workflows_beta;
                         request.respond(Ok(snapshot));
                         self.run_deferred_queue_work(deferred_queue_work, cx);
                     }
@@ -2973,6 +2978,7 @@ impl VibexWorkbench {
                             self.sidebar_organization_view_for(authority).to_remote();
                         snapshot.vibex_bot_enabled = self.ui_state.bot_sidebar.enabled;
                         snapshot.repo_hub_enabled = true;
+                        snapshot.workflows_enabled = self.ui_state.developer.workflows_beta;
                         request.respond(Ok(snapshot));
                     }
                     Err(rejection) => request.respond(Err(sidebar_mutation_error(rejection))),
@@ -3194,6 +3200,9 @@ impl VibexWorkbench {
         if state.sidebar.repo_hub_sidebar_disabled && state.workbench.active_tab == "forge" {
             state.workbench.active_tab = "agent".to_string();
         }
+        if !state.developer.workflows_beta && state.workbench.active_tab == "workflows" {
+            state.workbench.active_tab = "agent".to_string();
+        }
         self.ui_state = state;
         let active_authority = self.ui_state.sidebar.active_authority().to_string();
         self.ui_state
@@ -3297,6 +3306,13 @@ impl VibexWorkbench {
         let repo_hub_git_card = self.ui_state.workbench.repo_hub_git_branch_card;
         let repo_hub_default_tab =
             repo_hub_tab_from_default(self.ui_state.workbench.repo_hub_default_tab);
+        let repo_hub_workspace_id = self
+            .ui_state
+            .workbench
+            .repo_hub_workspace_id
+            .as_deref()
+            .and_then(|id| vibex_core::WorkspaceId::parse(id).ok());
+        let repo_hub_state = self.ui_state.workbench.repo_hub.clone();
         let right_rail_mode = right_rail_mode_from_activity_id(
             self.ui_state.right_rail.selected_activity_id.as_deref(),
         );
@@ -3321,7 +3337,13 @@ impl VibexWorkbench {
             workbench.set_repo_hub_enabled(repo_hub_git_card, cx);
         });
         self.forge_hub_view.update(cx, |hub, cx| {
-            hub.set_default_tab(repo_hub_default_tab, cx);
+            hub.restore_persisted_state(
+                repo_hub_default_tab,
+                repo_hub_workspace_id,
+                repo_hub_state,
+                false,
+                cx,
+            );
         });
         self.code_right_rail.update(cx, |right_rail, cx| {
             right_rail.set_mode(right_rail_mode, cx)

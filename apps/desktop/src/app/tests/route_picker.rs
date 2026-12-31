@@ -885,6 +885,9 @@ fn onboarding_full_window_flow_renders_and_transitions_cleanly(cx: &mut gpui::Te
     cx.update(gpui_component::init);
     cx.update(hint_layer::init);
     cx.update(|cx| cx.set_reduce_motion(true));
+    // Default onboarding renders through NSH (`OnboardingRenderer::Nsh`), whose
+    // background `"nsh-engine"` thread wakes the GPUI foreground queue on mount.
+    cx.executor().allow_parking();
     let workbench = Rc::new(RefCell::new(None));
     let slot = workbench.clone();
     let (_, cx) = cx.add_window_view(|window, cx| {
@@ -905,6 +908,10 @@ fn onboarding_full_window_flow_renders_and_transitions_cleanly(cx: &mut gpui::Te
     workbench.read_with(cx, |this, _| {
         assert!(!this.onboarding.open);
         assert!(!this.is_first_run_onboarding_open());
+        assert_eq!(
+            this.onboarding.renderer,
+            crate::onboarding_nsh::OnboardingRenderer::Gpui
+        );
     });
 
     // Activate first-run onboarding and render all four steps in both
@@ -1065,6 +1072,9 @@ fn nsh_onboarding_flow_handles_all_five_steps_capabilities_and_dual_renderer_ree
 
     cx.update(gpui_component::init);
     cx.update(|cx| cx.set_reduce_motion(true));
+    // Mounting `OnboardingRenderer::Nsh` spawns the background `"nsh-engine"`
+    // thread, which wakes the GPUI foreground queue from a foreign thread.
+    cx.executor().allow_parking();
 
     let (workbench, cx) = cx.add_window_view(|window, cx| {
         let mut ui_state = DesktopUiStateV1::default();
@@ -1072,6 +1082,11 @@ fn nsh_onboarding_flow_handles_all_five_steps_capabilities_and_dual_renderer_ree
         VibexWorkbench::with_initial_state(None, ui_state, None, window, cx)
     });
     cx.run_until_parked();
+
+    assert_eq!(
+        workbench.read_with(cx, |this, _| this.onboarding.renderer),
+        OnboardingRenderer::Gpui
+    );
 
     workbench.update_in(cx, |this, window, cx| {
         this.startup_loading = false;
@@ -6549,7 +6564,7 @@ fn switching_authorities_keeps_preferred_agent_and_agent_account_over_codex_and_
             this.agent_snapshots = agents.clone();
 
             // Frame 1: provisional profile-only catalog arrives (only Magpie, no AgentAccount).
-            this.runtime_catalog = Some(Rc::new(provisional_dev_catalog));
+            this.runtime_catalog = Some(Arc::new(provisional_dev_catalog));
             this.runtime_catalog_is_provisional = true;
             this.open_new_session(None, window, cx);
             assert_eq!(this.new_session_agent_id.as_ref(), Some(&antigravity));
@@ -6565,7 +6580,7 @@ fn switching_authorities_keeps_preferred_agent_and_agent_account_over_codex_and_
             assert!(this.new_session_runtime_selection_provisional);
 
             // Frame 2: authoritative catalog arrives with dev's AgentAccount + Gemini Neon.
-            this.runtime_catalog = Some(Rc::new(enriched_dev_catalog));
+            this.runtime_catalog = Some(Arc::new(enriched_dev_catalog));
             this.runtime_catalog_is_provisional = false;
             if this.new_session_runtime_selection_provisional {
                 this.new_session_runtime_selection = None;
@@ -6736,8 +6751,23 @@ fn sidebar_top_nav_drag_resolution_and_repo_hub_only_disable_contract() {
         })
     );
 
-    // Context menu exposes Disable exclusively for Repo Hub, while instance
-    // switcher stays outside the reorderable loop.
+    // Global nav visibility & ordering are unified under Layout settings:
+    // any global top-nav item can be hidden via `set_sidebar_top_nav_item_hidden`
+    // (with `RepoHub` kept bidirectionally synchronized with `repo_hub_sidebar_disabled`),
+    // and resetting restores default order and visibility.
+    let mut sidebar_ui = SidebarUiState::default();
+    assert!(sidebar_ui.set_top_nav_item_hidden(SidebarTopNavItem::RepoHub, true));
+    assert!(sidebar_ui.repo_hub_sidebar_disabled);
+    assert!(sidebar_ui.is_top_nav_item_hidden(SidebarTopNavItem::RepoHub));
+    assert!(sidebar_ui.set_top_nav_item_hidden(SidebarTopNavItem::UsageStatistics, true));
+    assert!(sidebar_ui.is_top_nav_item_hidden(SidebarTopNavItem::UsageStatistics));
+    assert!(sidebar_ui.reset_top_nav_customization());
+    assert!(!sidebar_ui.repo_hub_sidebar_disabled);
+    assert!(sidebar_ui.is_top_nav_default());
+
+    // Context menu exposes reorder actions, full top-nav reset, per-item
+    // hide, and a shortcut to Layout settings, while instance switcher stays
+    // outside the reorderable loop.
     let source = crate::app::app_source();
     let menu = source
         .split_once("    fn build_sidebar_top_nav_menu(")
@@ -6748,9 +6778,9 @@ fn sidebar_top_nav_drag_resolution_and_repo_hub_only_disable_contract() {
     assert!(menu.contains("SidebarTopNavMoveAction::MoveDown"));
     assert!(menu.contains("SidebarTopNavMoveAction::MoveToTop"));
     assert!(menu.contains("SidebarTopNavMoveAction::MoveToBottom"));
-    assert!(menu.contains("SidebarTopNavMoveAction::ResetDefault"));
-    assert!(menu.contains("if item == SidebarTopNavItem::RepoHub"));
-    assert!(menu.contains("set_repo_hub_sidebar_disabled(true, cx)"));
+    assert!(menu.contains("this.reset_sidebar_top_nav_order(cx)"));
+    assert!(menu.contains("this.set_sidebar_top_nav_item_hidden(item, true, cx)"));
+    assert!(menu.contains("SettingsSection::Layout"));
 }
 
 #[test]

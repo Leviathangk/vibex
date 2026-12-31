@@ -21,7 +21,7 @@ use gpui_component::{
     button::{Button, ButtonVariants as _},
     h_flex, v_flex,
 };
-use vibex_backend::{BackendFacade, DisconnectedBackend, MutationRequest};
+use vibex_backend::{BackendFacade, DisconnectedBackend, MutationRequest, WorkspaceSummary};
 use vibex_core::{
     AddProjectDraftIssueInput, AutomationRuleMode, BindRepoStewardInput, BotId, BotTemplateId,
     BranchForgeLifecycle, BranchForgeStatus, CancelCiRunInput, ChangeRequestDetail,
@@ -44,17 +44,23 @@ use vibex_core::{
     UpdateForgeEntityInput, UpdateProjectItemStatusInput, VibexSessionId, WorkspaceId,
     WorkspaceMode, unix_timestamp_ms,
 };
+use vibex_desktop_model::{
+    RepoHubActiveTab, RepoHubCiStatusFilter, RepoHubPrQuickFilter, RepoHubPrSubTab,
+    RepoHubStewardActivityFilter, RepoHubUiState,
+};
 use vibex_forge_ui::{
-    CreateComposerMode, ForgeHubAppearance, ForgeHubBridge, ForgeHubCommand, ForgeHubLocale,
-    ForgeHubRoot, ForgeHubSnapshot, ForgeHubThemePalette, ForgeHubWorkspaceOption,
-    ForgeStewardBotOption, PendingForkPreviewConfirmation, PendingMergeConfirmation, PrQuickFilter,
+    CiStatusFilter, CreateComposerMode, DEFAULT_LIST_PANE_WIDTH, ForgeHubAppearance,
+    ForgeHubBridge, ForgeHubCommand, ForgeHubLocale, ForgeHubRoot, ForgeHubSnapshot,
+    ForgeHubThemePalette, ForgeHubWorkspaceOption, ForgeStewardBotOption, MAX_LIST_PANE_WIDTH,
+    MIN_LIST_PANE_WIDTH, PendingForkPreviewConfirmation, PendingMergeConfirmation, PrQuickFilter,
     PrSubTab, ThemeRgba,
 };
 use vibex_ui::{
-    BranchForgeCardAction, BranchForgeCardModel, ForgeStatusTone, RepoHubTab, StewardPendingOffer,
-    build_address_review_prompt, build_fix_ci_prompt, build_resolve_conflicts_prompt,
-    build_work_on_issue_prompt, extract_repo_steward_pending_offers, find_repo_steward_binding,
-    project_branch_forge_card, repo_hub_title,
+    BranchForgeCardAction, BranchForgeCardModel, ForgeStatusTone, RepoHubTab,
+    StewardActivityFilter, StewardPendingOffer, build_address_review_prompt, build_fix_ci_prompt,
+    build_resolve_conflicts_prompt, build_work_on_issue_prompt,
+    extract_repo_steward_pending_offers, find_repo_steward_binding, project_branch_forge_card,
+    repo_hub_title, select_canonical_project_workspaces,
 };
 
 use crate::locale;
@@ -158,10 +164,111 @@ pub(crate) enum ForgeHubEvent {
         message: String,
         is_error: bool,
     },
-    WorkspaceSelected {
-        workspace_id: WorkspaceId,
+    StateChanged {
+        workspace_id: Option<WorkspaceId>,
+        state: RepoHubUiState,
     },
     RequestOpenProjectFolder,
+}
+
+fn repo_hub_active_tab_from_tab(tab: RepoHubTab) -> RepoHubActiveTab {
+    match tab {
+        RepoHubTab::ChangeRequests => RepoHubActiveTab::ChangeRequests,
+        RepoHubTab::Issues => RepoHubActiveTab::Issues,
+        RepoHubTab::CiRuns => RepoHubActiveTab::CiRuns,
+        RepoHubTab::Releases => RepoHubActiveTab::Releases,
+        RepoHubTab::Projects => RepoHubActiveTab::Projects,
+        RepoHubTab::Branches => RepoHubActiveTab::Branches,
+        RepoHubTab::Automation => RepoHubActiveTab::Automation,
+    }
+}
+
+fn repo_hub_tab_from_active(tab: RepoHubActiveTab) -> RepoHubTab {
+    match tab {
+        RepoHubActiveTab::ChangeRequests => RepoHubTab::ChangeRequests,
+        RepoHubActiveTab::Issues => RepoHubTab::Issues,
+        RepoHubActiveTab::CiRuns => RepoHubTab::CiRuns,
+        RepoHubActiveTab::Releases => RepoHubTab::Releases,
+        RepoHubActiveTab::Projects => RepoHubTab::Projects,
+        RepoHubActiveTab::Branches => RepoHubTab::Branches,
+        RepoHubActiveTab::Automation => RepoHubTab::Automation,
+    }
+}
+
+fn repo_hub_quick_filter_from_ui(filter: PrQuickFilter) -> RepoHubPrQuickFilter {
+    match filter {
+        PrQuickFilter::Mine => RepoHubPrQuickFilter::Mine,
+        PrQuickFilter::ReviewRequested => RepoHubPrQuickFilter::ReviewRequested,
+        PrQuickFilter::Draft => RepoHubPrQuickFilter::Draft,
+    }
+}
+
+fn pr_quick_filter_from_model(filter: RepoHubPrQuickFilter) -> PrQuickFilter {
+    match filter {
+        RepoHubPrQuickFilter::Mine => PrQuickFilter::Mine,
+        RepoHubPrQuickFilter::ReviewRequested => PrQuickFilter::ReviewRequested,
+        RepoHubPrQuickFilter::Draft => PrQuickFilter::Draft,
+    }
+}
+
+fn repo_hub_pr_sub_tab_from_ui(tab: PrSubTab) -> RepoHubPrSubTab {
+    match tab {
+        PrSubTab::Overview => RepoHubPrSubTab::Overview,
+        PrSubTab::Checks => RepoHubPrSubTab::Checks,
+        PrSubTab::Files => RepoHubPrSubTab::Files,
+    }
+}
+
+fn pr_sub_tab_from_model(tab: RepoHubPrSubTab) -> PrSubTab {
+    match tab {
+        RepoHubPrSubTab::Overview => PrSubTab::Overview,
+        RepoHubPrSubTab::Checks => PrSubTab::Checks,
+        RepoHubPrSubTab::Files => PrSubTab::Files,
+    }
+}
+
+fn repo_hub_ci_status_from_ui(status: CiStatusFilter) -> RepoHubCiStatusFilter {
+    match status {
+        CiStatusFilter::All => RepoHubCiStatusFilter::All,
+        CiStatusFilter::Failing => RepoHubCiStatusFilter::Failing,
+        CiStatusFilter::Passing => RepoHubCiStatusFilter::Passing,
+        CiStatusFilter::Running => RepoHubCiStatusFilter::Running,
+    }
+}
+
+fn ci_status_from_model(status: RepoHubCiStatusFilter) -> CiStatusFilter {
+    match status {
+        RepoHubCiStatusFilter::All => CiStatusFilter::All,
+        RepoHubCiStatusFilter::Failing => CiStatusFilter::Failing,
+        RepoHubCiStatusFilter::Passing => CiStatusFilter::Passing,
+        RepoHubCiStatusFilter::Running => CiStatusFilter::Running,
+    }
+}
+
+fn repo_hub_steward_filter_from_ui(filter: StewardActivityFilter) -> RepoHubStewardActivityFilter {
+    match filter {
+        StewardActivityFilter::All => RepoHubStewardActivityFilter::All,
+        StewardActivityFilter::WaitingApproval => RepoHubStewardActivityFilter::WaitingApproval,
+        StewardActivityFilter::Failed => RepoHubStewardActivityFilter::Failed,
+        StewardActivityFilter::Done => RepoHubStewardActivityFilter::Done,
+    }
+}
+
+fn steward_filter_from_model(filter: RepoHubStewardActivityFilter) -> StewardActivityFilter {
+    match filter {
+        RepoHubStewardActivityFilter::All => StewardActivityFilter::All,
+        RepoHubStewardActivityFilter::WaitingApproval => StewardActivityFilter::WaitingApproval,
+        RepoHubStewardActivityFilter::Failed => StewardActivityFilter::Failed,
+        RepoHubStewardActivityFilter::Done => StewardActivityFilter::Done,
+    }
+}
+
+fn normalize_state_filter_for_tab(tab: RepoHubTab, state: &str) -> String {
+    match state {
+        "open" | "closed" | "all" => state.to_string(),
+        "merged" if tab != RepoHubTab::Issues => "merged".to_string(),
+        _ => "open".to_string(),
+    }
 }
 
 struct ForgeNshHostState {
@@ -183,6 +290,9 @@ pub(crate) struct ForgeHubView {
     backend: Arc<BackendFacade>,
     workspace_id: Option<WorkspaceId>,
     available_workspaces: Vec<ForgeHubWorkspaceOption>,
+    /// Maps every eligible workspace ID (including worktree workspaces) to its
+    /// project's canonical entry ID in `available_workspaces`.
+    workspace_canonical_map: HashMap<WorkspaceId, WorkspaceId>,
     all_projects_scope: bool,
     readiness: Option<ForgeReadiness>,
     capabilities: ForgeCapabilities,
@@ -226,6 +336,8 @@ pub(crate) struct ForgeHubView {
     ci_runs: Vec<ForgeWorkflowRun>,
     ci_workflows: Vec<ForgeWorkflowDefinition>,
     selected_ci_run_id: Option<u64>,
+    ci_status_filter: CiStatusFilter,
+    ci_workflow_filter: Option<String>,
     selected_ci_jobs: Vec<ForgeCiJob>,
     selected_log_tail: Option<RedactedLogTail>,
     ci_triage_running: bool,
@@ -269,6 +381,10 @@ pub(crate) struct ForgeHubView {
     steward_loading: bool,
     steward_saving: bool,
     steward_repo_key: Option<String>,
+    steward_activity_filter: StewardActivityFilter,
+    list_pane_width: Option<f32>,
+    git_probed_workspace: Option<WorkspaceId>,
+    has_user_interaction: bool,
 
     create_mode: CreateComposerMode,
     ai_review_running: bool,
@@ -333,6 +449,7 @@ impl ForgeHubView {
             backend: Arc::new(DisconnectedBackend::facade()),
             workspace_id: None,
             available_workspaces: Vec::new(),
+            workspace_canonical_map: HashMap::new(),
             all_projects_scope: false,
             readiness: None,
             capabilities: ForgeCapabilities::github(),
@@ -372,6 +489,8 @@ impl ForgeHubView {
             ci_runs: Vec::new(),
             ci_workflows: Vec::new(),
             selected_ci_run_id: None,
+            ci_status_filter: CiStatusFilter::All,
+            ci_workflow_filter: None,
             selected_ci_jobs: Vec::new(),
             selected_log_tail: None,
             ci_triage_running: false,
@@ -411,6 +530,10 @@ impl ForgeHubView {
             steward_loading: false,
             steward_saving: false,
             steward_repo_key: None,
+            steward_activity_filter: StewardActivityFilter::All,
+            list_pane_width: None,
+            git_probed_workspace: None,
+            has_user_interaction: false,
             create_mode: CreateComposerMode::None,
             ai_review_running: false,
             ai_draft_running: false,
@@ -464,12 +587,126 @@ impl ForgeHubView {
         self.workspace_id.clone()
     }
 
+    fn resolve_workspace_option_id<'a>(
+        &'a self,
+        ws_id: &'a WorkspaceId,
+    ) -> Option<&'a WorkspaceId> {
+        self.workspace_canonical_map.get(ws_id).or_else(|| {
+            self.available_workspaces
+                .iter()
+                .find(|opt| &opt.workspace_id == ws_id)
+                .map(|opt| &opt.workspace_id)
+        })
+    }
+
+    fn active_workspace_option_id(&self) -> Option<WorkspaceId> {
+        let ws_id = self.workspace_id.as_ref()?;
+        self.resolve_workspace_option_id(ws_id)
+            .cloned()
+            .or_else(|| Some(ws_id.clone()))
+    }
+
+    pub(crate) fn persisted_state(&self) -> RepoHubUiState {
+        let mut state = RepoHubUiState {
+            all_projects_scope: self.all_projects_scope,
+            active_tab: self
+                .tab_explicitly_chosen
+                .then(|| repo_hub_active_tab_from_tab(self.active_tab)),
+            state_filter: normalize_state_filter_for_tab(self.active_tab, &self.state_filter),
+            quick_filter: self.quick_filter.map(repo_hub_quick_filter_from_ui),
+            pr_sub_tab: repo_hub_pr_sub_tab_from_ui(self.pr_sub_tab),
+            selected_pr_number: self.selected_pr_number,
+            selected_issue_number: self.selected_issue_number,
+            selected_ci_run_id: self.selected_ci_run_id,
+            ci_status_filter: repo_hub_ci_status_from_ui(self.ci_status_filter),
+            ci_workflow_filter: self.ci_workflow_filter.clone(),
+            selected_release_tag: self.selected_release_tag.clone(),
+            selected_board_id: self.selected_board_id.clone(),
+            git_history_all_branches: self.git_history_all_branches,
+            git_history_branch_filter: if self.git_history_all_branches {
+                None
+            } else {
+                self.git_history_branch_filter.clone()
+            },
+            selected_commit_hash: self.selected_commit_hash.clone(),
+            steward_activity_filter: repo_hub_steward_filter_from_ui(self.steward_activity_filter),
+            list_pane_width: self.list_pane_width,
+        };
+        state.normalize();
+        state
+    }
+
+    fn emit_persisted_state(&mut self, cx: &mut Context<Self>) {
+        self.has_user_interaction = true;
+        cx.emit(ForgeHubEvent::StateChanged {
+            workspace_id: self.workspace_id.clone(),
+            state: self.persisted_state(),
+        });
+    }
+
+    /// Restores the last selected project/scope and clicked Repo Hub state from
+    /// persisted desktop UI state. When `force` is `false`, skips overwriting
+    /// live selections if the user has already interacted with Repo Hub.
+    pub(crate) fn restore_persisted_state(
+        &mut self,
+        default_tab: RepoHubTab,
+        workspace_id: Option<WorkspaceId>,
+        mut state: RepoHubUiState,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.default_tab = default_tab;
+        if !force && self.has_user_interaction {
+            cx.notify();
+            return;
+        }
+        if force {
+            self.has_user_interaction = false;
+        }
+        state.normalize();
+        let workspace_changed = self.workspace_id != workspace_id;
+        self.workspace_id = workspace_id;
+        if workspace_changed {
+            self.clear_displayed_workspace_data();
+        }
+        self.all_projects_scope = state.all_projects_scope;
+        self.tab_explicitly_chosen = state.active_tab.is_some();
+        let mut next_tab = state
+            .active_tab
+            .map(repo_hub_tab_from_active)
+            .unwrap_or(default_tab);
+        if self.all_projects_scope && next_tab == RepoHubTab::Branches {
+            next_tab = RepoHubTab::ChangeRequests;
+        }
+        self.active_tab = next_tab;
+        self.state_filter = normalize_state_filter_for_tab(self.active_tab, &state.state_filter);
+        self.quick_filter = state.quick_filter.map(pr_quick_filter_from_model);
+        self.pr_sub_tab = pr_sub_tab_from_model(state.pr_sub_tab);
+        self.selected_pr_number = state.selected_pr_number;
+        self.selected_issue_number = state.selected_issue_number;
+        self.selected_ci_run_id = state.selected_ci_run_id;
+        self.ci_status_filter = ci_status_from_model(state.ci_status_filter);
+        self.ci_workflow_filter = state.ci_workflow_filter;
+        self.selected_release_tag = state.selected_release_tag;
+        self.selected_board_id = state.selected_board_id;
+        self.git_history_all_branches = state.git_history_all_branches;
+        self.git_history_branch_filter = state.git_history_branch_filter;
+        self.selected_commit_hash = state.selected_commit_hash;
+        self.steward_activity_filter = steward_filter_from_model(state.steward_activity_filter);
+        self.list_pane_width = state.list_pane_width;
+        self.create_mode = CreateComposerMode::None;
+        self.pending_merge = None;
+        self.pending_fork_preview = None;
+        cx.notify();
+    }
+
     pub(crate) fn set_backend(&mut self, backend: Arc<BackendFacade>, cx: &mut Context<Self>) {
         self.backend = backend;
         self.clear_all_caches();
-        self.clear_displayed_workspace_state();
+        self.clear_displayed_workspace_data();
         self.available_workspaces.clear();
-        self.loading = self.workspace_id.is_some();
+        self.workspace_canonical_map.clear();
+        self.loading = self.workspace_id.is_some() && self.active_tab != RepoHubTab::Branches;
         self.refreshing = false;
         self.detail_loading = false;
         self.detail_refreshing = false;
@@ -509,84 +746,36 @@ impl ForgeHubView {
                     return;
                 };
 
-                let mut options: Vec<ForgeHubWorkspaceOption> = summaries
-                    .into_iter()
-                    .filter(|summary| {
-                        !summary.project.is_temporary()
-                            && !vibex_core::is_bot_home_root_path(
-                                &summary.workspace.root_path,
-                                None,
-                            )
-                            && !vibex_core::is_bot_home_root_path(&summary.project.root_path, None)
-                    })
-                    .map(|summary| {
-                        let repo_full_name =
-                            if view.workspace_id.as_ref() == Some(&summary.workspace.id) {
-                                view.repo.as_ref().map(ForgeRepoRef::full_name)
-                            } else {
-                                None
-                            }
-                            .or_else(|| {
-                                view.workspace_meta_cache
-                                    .get(&summary.workspace.id)
-                                    .and_then(|meta| meta.repo.as_ref())
-                                    .map(ForgeRepoRef::full_name)
-                            });
-                        ForgeHubWorkspaceOption {
-                            workspace_id: summary.workspace.id,
-                            project_name: summary.project.name,
-                            display_path: compact_workspace_display_path(
-                                &summary.workspace.root_path,
-                            ),
-                            repo_full_name,
-                            git_branch: summary.git_branch,
-                            is_worktree: summary.workspace.mode != WorkspaceMode::CurrentCheckout,
-                        }
-                    })
-                    .collect();
-
-                options.sort_by(|a, b| {
-                    a.project_name
-                        .to_ascii_lowercase()
-                        .cmp(&b.project_name.to_ascii_lowercase())
-                        .then_with(|| a.is_worktree.cmp(&b.is_worktree))
-                        .then_with(|| a.display_path.cmp(&b.display_path))
-                });
+                let (options, canonical_map) = build_available_workspace_options(
+                    &summaries,
+                    view.workspace_id.as_ref(),
+                    view.repo.as_ref(),
+                    &view.workspace_meta_cache,
+                );
 
                 view.available_workspaces = options;
+                view.workspace_canonical_map = canonical_map;
 
                 if auto_select_fallback {
-                    let current_valid = view.workspace_id.as_ref().is_some_and(|ws_id| {
-                        view.available_workspaces
-                            .iter()
-                            .any(|opt| &opt.workspace_id == ws_id)
-                    });
-                    if current_valid {
-                        if let Some(ws) = view.workspace_id.clone() {
+                    match resolve_fallback_workspace_selection(
+                        view.workspace_id.as_ref(),
+                        &view.available_workspaces,
+                        &view.workspace_canonical_map,
+                    ) {
+                        FallbackWorkspaceDecision::KeepCurrent(ws) => {
                             view.activate(Some(ws), None, false, cx);
                         }
-                    } else if let Some(fallback) = view
-                        .available_workspaces
-                        .iter()
-                        .find(|opt| !opt.is_worktree && opt.git_branch.is_some())
-                        .or_else(|| {
-                            view.available_workspaces
-                                .iter()
-                                .find(|opt| !opt.is_worktree)
-                        })
-                        .or_else(|| view.available_workspaces.first())
-                        .map(|opt| opt.workspace_id.clone())
-                    {
-                        view.all_projects_scope = false;
-                        view.activate(Some(fallback.clone()), None, false, cx);
-                        cx.emit(ForgeHubEvent::WorkspaceSelected {
-                            workspace_id: fallback,
-                        });
-                    } else {
-                        view.workspace_id = None;
-                        view.clear_displayed_workspace_state();
-                        view.loading = false;
-                        view.refreshing = false;
+                        FallbackWorkspaceDecision::SelectFallback(fallback) => {
+                            // Adopt a valid anchor workspace without overwriting the user's
+                            // persisted selection or dropping an explicit All Projects scope.
+                            view.activate(Some(fallback), None, false, cx);
+                        }
+                        FallbackWorkspaceDecision::Clear => {
+                            view.workspace_id = None;
+                            view.clear_displayed_workspace_data();
+                            view.loading = false;
+                            view.refreshing = false;
+                        }
                     }
                 }
                 cx.notify();
@@ -597,8 +786,9 @@ impl ForgeHubView {
     pub(crate) fn clear_backend(&mut self, cx: &mut Context<Self>) {
         self.backend = Arc::new(DisconnectedBackend::facade());
         self.clear_all_caches();
-        self.clear_displayed_workspace_state();
+        self.clear_displayed_workspace_data();
         self.available_workspaces.clear();
+        self.workspace_canonical_map.clear();
         self.workspaces_seq = self.workspaces_seq.saturating_add(1);
         self.git_seq = self.git_seq.saturating_add(1);
         self.commit_detail_seq = self.commit_detail_seq.saturating_add(1);
@@ -666,49 +856,40 @@ impl ForgeHubView {
         self.active_list_key = None;
     }
 
-    fn clear_displayed_workspace_state(&mut self) {
+    fn clear_displayed_workspace_data(&mut self) {
         self.readiness = None;
         self.capabilities = ForgeCapabilities::github();
         self.repo = None;
         self.conventions = ForgeRepoConventions::default();
         self.prs.clear();
         self.pr_next_cursor = None;
-        self.selected_pr_number = None;
         self.selected_pr_detail = None;
         self.selected_pr_diff.clear();
         self.selected_pr_drafts.clear();
         self.issues.clear();
         self.issue_next_cursor = None;
-        self.selected_issue_number = None;
         self.selected_issue_detail = None;
         self.ci_runs.clear();
         self.ci_workflows.clear();
-        self.selected_ci_run_id = None;
         self.selected_ci_jobs.clear();
         self.selected_log_tail = None;
         self.ci_triage_running = false;
         self.selected_ci_triage = None;
         self.dispatch_workflow_open = false;
         self.releases.clear();
-        self.selected_release_tag = None;
         self.selected_release_detail = None;
         self.create_release_draft_open = false;
         self.github_app_modal_open = false;
         self.github_app_error = None;
         self.pending_steward_auth_identity = None;
         self.project_boards.clear();
-        self.selected_board_id = None;
         self.is_git_repo = false;
         self.git_branches.clear();
         self.git_remotes.clear();
         self.git_history.clear();
         self.git_history_has_more = false;
-        self.git_history_all_branches = true;
-        self.git_history_branch_filter = None;
-        self.git_history_search.clear();
         self.git_loading = false;
         self.git_mutating = false;
-        self.selected_commit_hash = None;
         self.selected_commit_detail = None;
         self.commit_detail_loading = false;
         self.steward_binding = None;
@@ -718,7 +899,26 @@ impl ForgeHubView {
         self.steward_active_worker_count = 0;
         self.steward_quota_resume_at_ms = None;
         self.steward_repo_key = None;
+        self.git_probed_workspace = None;
         self.active_list_key = None;
+    }
+
+    fn clear_workspace_selections(&mut self) {
+        self.selected_pr_number = None;
+        self.selected_issue_number = None;
+        self.selected_ci_run_id = None;
+        self.ci_workflow_filter = None;
+        self.selected_release_tag = None;
+        self.selected_board_id = None;
+        self.git_history_all_branches = true;
+        self.git_history_branch_filter = None;
+        self.git_history_search.clear();
+        self.selected_commit_hash = None;
+    }
+
+    fn clear_displayed_workspace_state(&mut self) {
+        self.clear_displayed_workspace_data();
+        self.clear_workspace_selections();
     }
 
     fn clear_displayed_tab_state(&mut self, tab: RepoHubTab, preserve_number: Option<u64>) {
@@ -726,7 +926,9 @@ impl ForgeHubView {
             RepoHubTab::ChangeRequests => {
                 self.prs.clear();
                 self.pr_next_cursor = None;
-                self.selected_pr_number = preserve_number;
+                if let Some(num) = preserve_number {
+                    self.selected_pr_number = Some(num);
+                }
                 self.selected_pr_detail = None;
                 self.selected_pr_diff.clear();
                 self.selected_pr_drafts.clear();
@@ -737,14 +939,15 @@ impl ForgeHubView {
             RepoHubTab::Issues => {
                 self.issues.clear();
                 self.issue_next_cursor = None;
-                self.selected_issue_number = preserve_number;
+                if let Some(num) = preserve_number {
+                    self.selected_issue_number = Some(num);
+                }
                 self.selected_issue_detail = None;
                 self.detail_loading = false;
                 self.detail_refreshing = false;
             }
             RepoHubTab::CiRuns => {
                 self.ci_runs.clear();
-                self.selected_ci_run_id = None;
                 self.selected_ci_jobs.clear();
                 self.selected_log_tail = None;
                 self.ci_triage_running = false;
@@ -754,13 +957,11 @@ impl ForgeHubView {
             }
             RepoHubTab::Releases => {
                 self.releases.clear();
-                self.selected_release_tag = None;
                 self.selected_release_detail = None;
                 self.release_detail_loading = false;
             }
             RepoHubTab::Projects => {
                 self.project_boards.clear();
-                self.selected_board_id = None;
             }
             RepoHubTab::Branches | RepoHubTab::Automation => {}
         }
@@ -972,6 +1173,7 @@ impl ForgeHubView {
         self.tab_explicitly_chosen = false;
         if self.active_tab != tab {
             self.active_tab = tab;
+            self.state_filter = normalize_state_filter_for_tab(tab, &self.state_filter);
             self.create_mode = CreateComposerMode::None;
             self.pending_merge = None;
             self.pending_fork_preview = None;
@@ -1002,8 +1204,14 @@ impl ForgeHubView {
     ) {
         self.tab_explicitly_chosen = true;
         self.active_tab = tab;
+        self.state_filter = normalize_state_filter_for_tab(tab, &self.state_filter);
         self.all_projects_scope = false;
         self.activate(workspace_id, None, false, cx);
+        self.emit_persisted_state(cx);
+    }
+
+    pub(crate) fn set_all_projects_scope_false(&mut self) {
+        self.all_projects_scope = false;
     }
 
     /// Activates Repo Hub for a workspace, optionally jumping straight to a PR
@@ -1024,7 +1232,18 @@ impl ForgeHubView {
         self.pending_fork_preview = None;
 
         if workspace_changed {
-            self.clear_displayed_workspace_state();
+            self.clear_displayed_workspace_data();
+            if self.all_projects_scope {
+                // In All Projects scope, PR/Issue selections belong to the
+                // cross-project feed rather than the anchor workspace.
+                let preserved_pr = self.selected_pr_number;
+                let preserved_issue = self.selected_issue_number;
+                self.clear_workspace_selections();
+                self.selected_pr_number = preserved_pr;
+                self.selected_issue_number = preserved_issue;
+            } else {
+                self.clear_workspace_selections();
+            }
             self.load_seq = self.load_seq.saturating_add(1);
             self.detail_seq = self.detail_seq.saturating_add(1);
             self.diff_seq = self.diff_seq.saturating_add(1);
@@ -1052,24 +1271,38 @@ impl ForgeHubView {
             self.ensure_conventions_loaded(cx);
         } else if focus_pr_number.is_some() {
             self.create_mode = CreateComposerMode::None;
+            self.tab_explicitly_chosen = true;
             self.active_tab = RepoHubTab::ChangeRequests;
             self.selected_pr_number = focus_pr_number;
         } else if !self.tab_explicitly_chosen {
             self.active_tab = self.default_tab;
         }
 
-        if self.available_workspaces.is_empty() || workspace_id.is_none() {
+        let unknown_workspace = workspace_id.as_ref().is_some_and(|ws_id| {
+            !self.workspace_canonical_map.contains_key(ws_id)
+                && !self
+                    .available_workspaces
+                    .iter()
+                    .any(|opt| &opt.workspace_id == ws_id)
+        });
+        if self.available_workspaces.is_empty() || workspace_id.is_none() || unknown_workspace {
             self.refresh_available_workspaces(workspace_id.is_none(), cx);
         }
 
         if self.workspace_id.is_some()
-            && (workspace_changed || self.active_tab == RepoHubTab::Branches)
+            && (workspace_changed
+                || self.git_probed_workspace.as_ref() != self.workspace_id.as_ref()
+                || self.active_tab == RepoHubTab::Branches)
         {
             self.load_local_git_state(false, cx);
         }
 
         if self.active_tab != RepoHubTab::Branches {
             self.load_active_tab(focus_pr_number, false, cx);
+        } else if self.workspace_id.is_some() && self.readiness.is_none() && self.repo.is_none() {
+            // Probe remote forge readiness quietly when starting on Branches so
+            // remote tabs appear in the header for remote-backed repositories.
+            self.load_active_tab(None, false, cx);
         } else {
             self.loading = false;
             self.refreshing = false;
@@ -1087,6 +1320,10 @@ impl ForgeHubView {
 
     pub(crate) fn cached_ci_runs(&self) -> &[ForgeWorkflowRun] {
         &self.ci_runs
+    }
+
+    pub(crate) fn cached_repo_name(&self) -> Option<String> {
+        self.repo.as_ref().map(|repo| repo.full_name())
     }
 
     pub(crate) fn activate_issue(
@@ -1111,10 +1348,13 @@ impl ForgeHubView {
         self.error_message = None;
         self.notice_message = None;
         self.create_mode = CreateComposerMode::None;
+        self.tab_explicitly_chosen = true;
         self.active_tab = RepoHubTab::Issues;
+        self.state_filter = normalize_state_filter_for_tab(RepoHubTab::Issues, &self.state_filter);
         self.selected_issue_number = Some(issue_number);
         self.load_active_tab(None, false, cx);
         self.select_issue_inner(issue_number, false, cx);
+        self.emit_persisted_state(cx);
     }
 
     pub(crate) fn activate_ci_run(
@@ -1139,10 +1379,12 @@ impl ForgeHubView {
         self.error_message = None;
         self.notice_message = None;
         self.create_mode = CreateComposerMode::None;
+        self.tab_explicitly_chosen = true;
         self.active_tab = RepoHubTab::CiRuns;
         self.selected_ci_run_id = Some(run_id);
         self.load_active_tab(None, false, cx);
         self.load_failed_ci_log(run_id, None, false, cx);
+        self.emit_persisted_state(cx);
     }
 
     /// Lazily loads repository PR templates & CODEOWNERS only when the user
@@ -1207,6 +1449,14 @@ impl ForgeHubView {
         let active_tab = self.active_tab;
         let cache_key = self.current_list_cache_key(&ws_id, active_tab);
         let key_changed = self.active_list_key.as_ref() != Some(&cache_key);
+        if !force_refresh
+            && focus_pr_number.is_none()
+            && !key_changed
+            && self._load_task.is_some()
+            && (self.loading || active_tab == RepoHubTab::Branches)
+        {
+            return;
+        }
 
         // Hydrate workspace readiness/repo metadata from cache if still fresh.
         let cached_meta = self
@@ -1274,7 +1524,7 @@ impl ForgeHubView {
                 // Expired beyond SWR window: clear stale list and show crisp skeletons.
                 self.active_list_key = Some(cache_key.clone());
                 self.clear_displayed_tab_state(active_tab, focus_pr_number);
-                self.loading = true;
+                self.loading = active_tab != RepoHubTab::Branches;
                 self.refreshing = false;
                 self.error_message = None;
                 cx.notify();
@@ -1289,7 +1539,7 @@ impl ForgeHubView {
                 // Cache miss on new tab/filter/search/workspace: clear old items immediately
                 // so the user sees clean skeletons instead of stuck stale rows.
                 self.clear_displayed_tab_state(active_tab, focus_pr_number);
-                self.loading = true;
+                self.loading = active_tab != RepoHubTab::Branches;
                 self.refreshing = false;
             }
             self.error_message = None;
@@ -1356,30 +1606,7 @@ impl ForgeHubView {
                 match active_tab {
                     RepoHubTab::ChangeRequests => {
                         if all_projects_scope {
-                            let workspaces = backend
-                                .workspace()
-                                .list_workspaces()
-                                .await
-                                .unwrap_or_default();
-                            let probed = future::join_all(workspaces.into_iter().map(|ws| {
-                                let backend = backend.clone();
-                                async move {
-                                    let id = ws.workspace.id;
-                                    let res = backend.forge().probe_readiness(id.clone()).await;
-                                    (id, res)
-                                }
-                            }))
-                            .await;
-                            let mut seen_repos = std::collections::HashSet::new();
-                            let mut targets = Vec::new();
-                            for (target_ws, res) in probed {
-                                if let Ok((r, _, Some(ws_repo))) = res
-                                    && r.is_ready()
-                                    && seen_repos.insert(ws_repo.repo_key())
-                                {
-                                    targets.push((target_ws, ws_repo));
-                                }
-                            }
+                            let targets = probe_all_project_repos(&backend).await;
                             let pages = future::join_all(targets.into_iter().map(
                                 |(target_ws, ws_repo)| {
                                     let backend = backend.clone();
@@ -1447,30 +1674,7 @@ impl ForgeHubView {
                     }
                     RepoHubTab::Issues => {
                         if all_projects_scope {
-                            let workspaces = backend
-                                .workspace()
-                                .list_workspaces()
-                                .await
-                                .unwrap_or_default();
-                            let probed = future::join_all(workspaces.into_iter().map(|ws| {
-                                let backend = backend.clone();
-                                async move {
-                                    let id = ws.workspace.id;
-                                    let res = backend.forge().probe_readiness(id.clone()).await;
-                                    (id, res)
-                                }
-                            }))
-                            .await;
-                            let mut seen_repos = std::collections::HashSet::new();
-                            let mut targets = Vec::new();
-                            for (target_ws, res) in probed {
-                                if let Ok((r, _, Some(ws_repo))) = res
-                                    && r.is_ready()
-                                    && seen_repos.insert(ws_repo.repo_key())
-                                {
-                                    targets.push((target_ws, ws_repo));
-                                }
-                            }
+                            let targets = probe_all_project_repos(&backend).await;
                             let pages = future::join_all(targets.into_iter().map(
                                 |(target_ws, ws_repo)| {
                                     let backend = backend.clone();
@@ -1616,13 +1820,18 @@ impl ForgeHubView {
                 view.repo = repo.clone();
                 view.error_message = fetch_error.clone();
 
-                if let Some(resolved_repo) = repo.as_ref()
-                    && let Some(opt) = view
+                if let Some(resolved_repo) = repo.as_ref() {
+                    let target_option_id = view
+                        .resolve_workspace_option_id(&ws_id)
+                        .unwrap_or(&ws_id)
+                        .clone();
+                    if let Some(opt) = view
                         .available_workspaces
                         .iter_mut()
-                        .find(|opt| opt.workspace_id == ws_id)
-                {
-                    opt.repo_full_name = Some(resolved_repo.full_name());
+                        .find(|opt| opt.workspace_id == target_option_id)
+                    {
+                        opt.repo_full_name = Some(resolved_repo.full_name());
+                    }
                 }
 
                 if probed_fresh {
@@ -1895,6 +2104,7 @@ impl ForgeHubView {
             },
             now_ms: self.snapshot_now_ms,
             workspace_id: self.workspace_id.clone(),
+            active_workspace_option_id: self.active_workspace_option_id(),
             available_workspaces: self.available_workspaces.clone(),
             all_projects_scope: self.all_projects_scope,
             readiness: self.readiness.clone(),
@@ -1934,6 +2144,8 @@ impl ForgeHubView {
             ci_runs: self.ci_runs.clone(),
             ci_workflows: self.ci_workflows.clone(),
             selected_ci_run_id: self.selected_ci_run_id,
+            ci_status_filter: self.ci_status_filter,
+            ci_workflow_filter: self.ci_workflow_filter.clone(),
             selected_ci_jobs: self.selected_ci_jobs.clone(),
             selected_log_tail: self.selected_log_tail.clone(),
             ci_triage_running: self.ci_triage_running,
@@ -1972,6 +2184,8 @@ impl ForgeHubView {
             github_app_error: self.github_app_error.clone(),
             steward_loading: self.steward_loading,
             steward_saving: self.steward_saving,
+            steward_activity_filter: self.steward_activity_filter,
+            list_pane_width: self.list_pane_width.unwrap_or(DEFAULT_LIST_PANE_WIDTH),
             create_mode: self.create_mode,
             ai_review_running: self.ai_review_running,
             ai_draft_running: self.ai_draft_running,
@@ -1986,15 +2200,15 @@ impl ForgeHubView {
             ForgeHubCommand::Refresh => self.refresh(cx),
             ForgeHubCommand::SetAllProjectsScope(all) => self.toggle_all_projects_scope(all, cx),
             ForgeHubCommand::SelectWorkspace(ws_id) => {
+                let workspace_changed = self.workspace_id.as_ref() != Some(&ws_id);
                 self.all_projects_scope = false;
                 self.pr_next_cursor = None;
                 self.issue_next_cursor = None;
-                self.selected_pr_number = None;
-                self.selected_issue_number = None;
-                self.activate(Some(ws_id.clone()), None, false, cx);
-                cx.emit(ForgeHubEvent::WorkspaceSelected {
-                    workspace_id: ws_id,
-                });
+                if workspace_changed {
+                    self.clear_workspace_selections();
+                }
+                self.activate(Some(ws_id), None, false, cx);
+                self.emit_persisted_state(cx);
             }
             ForgeHubCommand::OpenProjectFolder => {
                 cx.emit(ForgeHubEvent::RequestOpenProjectFolder);
@@ -2014,18 +2228,27 @@ impl ForgeHubView {
             }
             ForgeHubCommand::LoadMore => self.load_more_items(cx),
 
-            ForgeHubCommand::SelectPr(num) => self.select_pr(num, cx),
+            ForgeHubCommand::SelectPr(num) => {
+                self.select_pr(num, cx);
+                self.emit_persisted_state(cx);
+            }
             ForgeHubCommand::OpenLinkedPr(num) => {
+                self.tab_explicitly_chosen = true;
                 self.active_tab = RepoHubTab::ChangeRequests;
                 self.pr_sub_tab = PrSubTab::Overview;
+                self.selected_pr_number = Some(num);
                 self.create_mode = CreateComposerMode::None;
                 self.pending_merge = None;
                 self.pending_fork_preview = None;
                 self.load_active_tab(Some(num), false, cx);
+                self.emit_persisted_state(cx);
             }
             ForgeHubCommand::SelectPrSubTab(tab) => {
-                self.pr_sub_tab = tab;
-                cx.notify();
+                if self.pr_sub_tab != tab {
+                    self.pr_sub_tab = tab;
+                    self.emit_persisted_state(cx);
+                    cx.notify();
+                }
             }
             ForgeHubCommand::ToggleFileViewed {
                 file_path,
@@ -2116,13 +2339,21 @@ impl ForgeHubView {
             }
             ForgeHubCommand::TeardownPrPreview => self.teardown_pr_preview(cx),
 
-            ForgeHubCommand::SelectIssue(num) => self.select_issue(num, cx),
+            ForgeHubCommand::SelectIssue(num) => {
+                self.select_issue(num, cx);
+                self.emit_persisted_state(cx);
+            }
             ForgeHubCommand::OpenLinkedIssue(num) => {
+                self.tab_explicitly_chosen = true;
                 self.active_tab = RepoHubTab::Issues;
+                self.state_filter =
+                    normalize_state_filter_for_tab(RepoHubTab::Issues, &self.state_filter);
+                self.selected_issue_number = Some(num);
                 self.create_mode = CreateComposerMode::None;
                 self.pending_merge = None;
                 self.pending_fork_preview = None;
                 self.load_active_tab(Some(num), false, cx);
+                self.emit_persisted_state(cx);
             }
             ForgeHubCommand::SubmitIssueComment { body } => self.submit_issue_comment(body, cx),
             ForgeHubCommand::UpdateIssueMetadata {
@@ -2152,6 +2383,33 @@ impl ForgeHubView {
 
             ForgeHubCommand::SelectCiRun(run_id) => {
                 self.select_ci_run_inner(run_id, false, cx);
+                self.emit_persisted_state(cx);
+            }
+            ForgeHubCommand::SetCiStatusFilter(status) => {
+                if self.ci_status_filter != status {
+                    self.ci_status_filter = status;
+                    self.emit_persisted_state(cx);
+                    cx.notify();
+                }
+            }
+            ForgeHubCommand::SetCiWorkflowFilter(workflow) => {
+                let normalized = workflow
+                    .map(|w| w.trim().to_string())
+                    .filter(|w| !w.is_empty());
+                if self.ci_workflow_filter != normalized {
+                    self.ci_workflow_filter = normalized;
+                    self.emit_persisted_state(cx);
+                    cx.notify();
+                }
+            }
+            ForgeHubCommand::ResetCiFilters => {
+                if self.ci_status_filter != CiStatusFilter::All || self.ci_workflow_filter.is_some()
+                {
+                    self.ci_status_filter = CiStatusFilter::All;
+                    self.ci_workflow_filter = None;
+                    self.emit_persisted_state(cx);
+                    cx.notify();
+                }
             }
             ForgeHubCommand::LoadFailedCiLog {
                 run_id,
@@ -2160,12 +2418,14 @@ impl ForgeHubView {
             } => {
                 self.selected_ci_run_id = Some(run_id);
                 self.load_failed_ci_log(run_id, repo, send_to_agent, cx);
+                self.emit_persisted_state(cx);
             }
             ForgeHubCommand::RerunCiRun { run_id, repo } => self.rerun_ci_run(run_id, repo, cx),
             ForgeHubCommand::CancelCiRun { run_id, repo } => self.cancel_ci_run(run_id, repo, cx),
             ForgeHubCommand::TriageCiRun { run_id, repo } => {
                 self.selected_ci_run_id = Some(run_id);
                 self.triage_ci_run(run_id, repo, cx);
+                self.emit_persisted_state(cx);
             }
             ForgeHubCommand::OpenDispatchWorkflowModal => {
                 self.dispatch_workflow_open = true;
@@ -2186,6 +2446,7 @@ impl ForgeHubView {
 
             ForgeHubCommand::SelectRelease(tag) => {
                 self.select_release_inner(tag, false, cx);
+                self.emit_persisted_state(cx);
             }
             ForgeHubCommand::OpenCreateReleaseDraftModal => {
                 self.create_release_draft_open = true;
@@ -2206,6 +2467,7 @@ impl ForgeHubView {
             }
             ForgeHubCommand::SelectProjectBoard(board_id) => {
                 self.selected_board_id = Some(board_id);
+                self.emit_persisted_state(cx);
                 cx.notify();
             }
             ForgeHubCommand::MoveProjectItemStatus {
@@ -2261,6 +2523,7 @@ impl ForgeHubView {
                 self.selected_commit_hash = None;
                 self.selected_commit_detail = None;
                 self.load_local_git_state(false, cx);
+                self.emit_persisted_state(cx);
             }
             ForgeHubCommand::SearchGitHistory(query) => {
                 self.git_history_search = query.trim().to_string();
@@ -2273,7 +2536,10 @@ impl ForgeHubView {
                     self.load_local_git_state(true, cx);
                 }
             }
-            ForgeHubCommand::SelectGitCommit(hash) => self.select_git_commit(hash, cx),
+            ForgeHubCommand::SelectGitCommit(hash) => {
+                self.select_git_commit(hash, cx);
+                self.emit_persisted_state(cx);
+            }
             ForgeHubCommand::CheckoutGitBranch(name) => self.checkout_git_branch(name, cx),
             ForgeHubCommand::CreateGitBranch {
                 name,
@@ -2355,6 +2621,28 @@ impl ForgeHubView {
             }
             ForgeHubCommand::OpenLinkedSession(session_id) => {
                 cx.emit(ForgeHubEvent::OpenSession { session_id });
+            }
+            ForgeHubCommand::SetStewardActivityFilter(filter) => {
+                if self.steward_activity_filter != filter {
+                    self.steward_activity_filter = filter;
+                    self.emit_persisted_state(cx);
+                    cx.notify();
+                }
+            }
+            ForgeHubCommand::SetListPaneWidth(width) => {
+                if width.is_finite() {
+                    let clamped = width.clamp(MIN_LIST_PANE_WIDTH, MAX_LIST_PANE_WIDTH);
+                    let next = if (clamped - DEFAULT_LIST_PANE_WIDTH).abs() < 0.5 {
+                        None
+                    } else {
+                        Some(clamped)
+                    };
+                    if self.list_pane_width != next {
+                        self.list_pane_width = next;
+                        self.emit_persisted_state(cx);
+                        cx.notify();
+                    }
+                }
             }
 
             ForgeHubCommand::OpenCreateModal(mode) => {
@@ -3359,14 +3647,20 @@ impl ForgeHubView {
         self.selected_pr_number = None;
         self.selected_issue_number = None;
         self.load_active_tab(None, false, cx);
+        self.emit_persisted_state(cx);
     }
 
     fn select_tab(&mut self, tab: RepoHubTab, cx: &mut Context<Self>) {
+        let was_explicit = self.tab_explicitly_chosen;
         self.tab_explicitly_chosen = true;
         if self.active_tab == tab {
+            if !was_explicit {
+                self.emit_persisted_state(cx);
+            }
             return;
         }
         self.active_tab = tab;
+        self.state_filter = normalize_state_filter_for_tab(tab, &self.state_filter);
         self.create_mode = CreateComposerMode::None;
         self.pending_merge = None;
         self.pending_fork_preview = None;
@@ -3379,6 +3673,7 @@ impl ForgeHubView {
         } else {
             self.load_active_tab(None, false, cx);
         }
+        self.emit_persisted_state(cx);
     }
 
     fn load_local_git_state(&mut self, append_history: bool, cx: &mut Context<Self>) {
@@ -3413,15 +3708,33 @@ impl ForgeHubView {
             let Ok(branch_list) = branch_res else {
                 return Ok::<_, String>(None);
             };
+            let mut effective_all_branches = all_branches;
+            let mut effective_ref_name = ref_name;
+            let mut branch_filter_reset = false;
+            if !effective_all_branches
+                && let Some(ref target_branch) = effective_ref_name
+                && !branch_list
+                    .branches
+                    .iter()
+                    .any(|branch| branch.name == *target_branch)
+            {
+                effective_all_branches = true;
+                effective_ref_name = None;
+                branch_filter_reset = true;
+            }
             let history = backend
                 .git()
                 .git_history(GitHistoryRequest {
                     workspace_id: ws_for_task,
                     limit: Some(60),
-                    before_commit,
-                    ref_name,
-                    all_branches,
-                    skip,
+                    before_commit: if branch_filter_reset {
+                        None
+                    } else {
+                        before_commit
+                    },
+                    ref_name: effective_ref_name,
+                    all_branches: effective_all_branches,
+                    skip: if branch_filter_reset { None } else { skip },
                     author: None,
                     query,
                     authored_after_ms: None,
@@ -3429,7 +3742,7 @@ impl ForgeHubView {
                 })
                 .await
                 .map_err(|err| err.message)?;
-            Ok(Some((branch_list, history)))
+            Ok(Some((branch_list, history, branch_filter_reset)))
         });
         cx.notify();
 
@@ -3441,14 +3754,19 @@ impl ForgeHubView {
                 }
                 view.git_loading = false;
                 view.loading_more = false;
+                view.git_probed_workspace = Some(ws_id.clone());
                 view.snapshot_now_ms = unix_timestamp_ms();
                 match outcome {
-                    Ok(Ok(Some((branch_list, history)))) => {
+                    Ok(Ok(Some((branch_list, history, branch_filter_reset)))) => {
                         view.is_git_repo = true;
                         view.git_branches = branch_list.branches;
                         view.git_remotes = branch_list.remotes;
                         view.git_history_has_more = history.has_more;
-                        if append_history {
+                        if branch_filter_reset {
+                            view.git_history_all_branches = true;
+                            view.git_history_branch_filter = None;
+                        }
+                        if append_history && !branch_filter_reset {
                             for commit in history.commits {
                                 if !view.git_history.iter().any(|c| c.hash == commit.hash) {
                                     view.git_history.push(commit);
@@ -3456,6 +3774,20 @@ impl ForgeHubView {
                             }
                         } else {
                             view.git_history = history.commits;
+                            if let Some(hash) = view.selected_commit_hash.clone() {
+                                if view.git_history.iter().any(|c| c.hash == hash) {
+                                    if view
+                                        .selected_commit_detail
+                                        .as_ref()
+                                        .is_none_or(|detail| detail.summary.hash != hash)
+                                    {
+                                        view.select_git_commit(hash, cx);
+                                    }
+                                } else {
+                                    view.selected_commit_hash = None;
+                                    view.selected_commit_detail = None;
+                                }
+                            }
                         }
                         if view.repo.is_none()
                             && !view.all_projects_scope
@@ -3635,6 +3967,7 @@ impl ForgeHubView {
         self.git_mutating = true;
         self.error_message = None;
         let backend = self.backend.clone();
+        let old_label = old_name.clone();
         let new_label = new_name.clone();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             backend
@@ -3654,6 +3987,10 @@ impl ForgeHubView {
                 view.git_mutating = false;
                 match outcome {
                     Ok(Ok(_)) => {
+                        if view.git_history_branch_filter.as_deref() == Some(old_label.as_str()) {
+                            view.git_history_branch_filter = Some(new_label.clone());
+                            view.emit_persisted_state(cx);
+                        }
                         view.notice_message = Some(format!(
                             "{} {}",
                             locale::text(
@@ -3706,6 +4043,7 @@ impl ForgeHubView {
                         {
                             view.git_history_all_branches = true;
                             view.git_history_branch_filter = None;
+                            view.emit_persisted_state(cx);
                         }
                         view.notice_message = Some(format!(
                             "{} {}",
@@ -3767,11 +4105,13 @@ impl ForgeHubView {
     }
 
     fn select_filter(&mut self, state: &str, cx: &mut Context<Self>) {
-        if self.state_filter == state {
+        let normalized = normalize_state_filter_for_tab(self.active_tab, state);
+        if self.state_filter == normalized {
             return;
         }
-        self.state_filter = state.to_string();
+        self.state_filter = normalized;
         self.load_active_tab(None, false, cx);
+        self.emit_persisted_state(cx);
     }
 
     fn toggle_quick_filter(&mut self, filter: PrQuickFilter, cx: &mut Context<Self>) {
@@ -3781,6 +4121,7 @@ impl ForgeHubView {
             Some(filter)
         };
         self.load_active_tab(None, false, cx);
+        self.emit_persisted_state(cx);
     }
 
     fn load_more_items(&mut self, cx: &mut Context<Self>) {
@@ -7096,6 +7437,156 @@ impl nsh_core::image::loader::Transport for ReqwestNshImageTransport {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FallbackWorkspaceDecision {
+    KeepCurrent(WorkspaceId),
+    SelectFallback(WorkspaceId),
+    Clear,
+}
+
+fn build_available_workspace_options(
+    summaries: &[WorkspaceSummary],
+    active_workspace_id: Option<&WorkspaceId>,
+    active_repo: Option<&ForgeRepoRef>,
+    workspace_meta_cache: &HashMap<WorkspaceId, CachedWorkspaceMeta>,
+) -> (
+    Vec<ForgeHubWorkspaceOption>,
+    HashMap<WorkspaceId, WorkspaceId>,
+) {
+    let vibex_ui::CanonicalProjectWorkspaces {
+        workspaces,
+        canonical_by_workspace_id,
+    } = select_canonical_project_workspaces(summaries);
+    let options: Vec<ForgeHubWorkspaceOption> = workspaces
+        .into_iter()
+        .map(|summary| {
+            let matches_active = active_workspace_id.is_some_and(|active_ws| {
+                active_ws == &summary.workspace.id
+                    || canonical_by_workspace_id.get(active_ws) == Some(&summary.workspace.id)
+            });
+            let repo_full_name = if matches_active {
+                active_repo.map(ForgeRepoRef::full_name)
+            } else {
+                None
+            }
+            .or_else(|| {
+                workspace_meta_cache
+                    .get(&summary.workspace.id)
+                    .and_then(|meta| meta.repo.as_ref())
+                    .map(ForgeRepoRef::full_name)
+            })
+            .or_else(|| {
+                if matches_active {
+                    active_workspace_id
+                        .and_then(|active_ws| workspace_meta_cache.get(active_ws))
+                        .and_then(|meta| meta.repo.as_ref())
+                        .map(ForgeRepoRef::full_name)
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                workspace_meta_cache
+                    .iter()
+                    .filter(|(cached_ws_id, meta)| {
+                        meta.repo.is_some()
+                            && canonical_by_workspace_id.get(*cached_ws_id)
+                                == Some(&summary.workspace.id)
+                    })
+                    .max_by(|(a_id, a_meta), (b_id, b_meta)| {
+                        a_meta
+                            .fetched_at_ms
+                            .cmp(&b_meta.fetched_at_ms)
+                            .then_with(|| b_id.as_str().cmp(a_id.as_str()))
+                    })
+                    .and_then(|(_, meta)| meta.repo.as_ref())
+                    .map(ForgeRepoRef::full_name)
+            });
+            ForgeHubWorkspaceOption {
+                workspace_id: summary.workspace.id,
+                project_name: summary.project.name,
+                display_path: compact_workspace_display_path(&summary.workspace.root_path),
+                repo_full_name,
+                git_branch: summary.git_branch,
+                is_worktree: summary.workspace.mode != WorkspaceMode::CurrentCheckout,
+            }
+        })
+        .collect();
+    (options, canonical_by_workspace_id)
+}
+
+fn resolve_fallback_workspace_selection(
+    current_workspace_id: Option<&WorkspaceId>,
+    available_workspaces: &[ForgeHubWorkspaceOption],
+    canonical_map: &HashMap<WorkspaceId, WorkspaceId>,
+) -> FallbackWorkspaceDecision {
+    let current_valid = current_workspace_id.is_some_and(|ws_id| {
+        canonical_map.contains_key(ws_id)
+            || available_workspaces
+                .iter()
+                .any(|opt| &opt.workspace_id == ws_id)
+    });
+    if current_valid && let Some(ws) = current_workspace_id {
+        return FallbackWorkspaceDecision::KeepCurrent(ws.clone());
+    }
+    if let Some(fallback) = available_workspaces
+        .iter()
+        .find(|opt| !opt.is_worktree && opt.git_branch.is_some())
+        .or_else(|| available_workspaces.iter().find(|opt| !opt.is_worktree))
+        .or_else(|| available_workspaces.first())
+        .map(|opt| opt.workspace_id.clone())
+    {
+        FallbackWorkspaceDecision::SelectFallback(fallback)
+    } else {
+        FallbackWorkspaceDecision::Clear
+    }
+}
+
+async fn probe_all_project_repos_with<F, Fut>(
+    workspaces: &[WorkspaceSummary],
+    probe: F,
+) -> Vec<(WorkspaceId, ForgeRepoRef)>
+where
+    F: Fn(WorkspaceId) -> Fut,
+    Fut: std::future::Future<
+            Output = Result<
+                (ForgeReadiness, ForgeCapabilities, Option<ForgeRepoRef>),
+                vibex_backend::BackendError,
+            >,
+        >,
+{
+    let canonical = select_canonical_project_workspaces(workspaces);
+    let probed = future::join_all(canonical.workspaces.into_iter().map(|ws| {
+        let id = ws.workspace.id;
+        let fut = probe(id.clone());
+        async move { (id, fut.await) }
+    }))
+    .await;
+    let mut seen_repos = std::collections::HashSet::new();
+    let mut targets = Vec::new();
+    for (target_ws, res) in probed {
+        if let Ok((r, _, Some(ws_repo))) = res
+            && r.is_ready()
+            && seen_repos.insert(ws_repo.repo_key())
+        {
+            targets.push((target_ws, ws_repo));
+        }
+    }
+    targets
+}
+
+async fn probe_all_project_repos(backend: &BackendFacade) -> Vec<(WorkspaceId, ForgeRepoRef)> {
+    let workspaces = backend
+        .workspace()
+        .list_workspaces()
+        .await
+        .unwrap_or_default();
+    probe_all_project_repos_with(&workspaces, |id| async move {
+        backend.forge().probe_readiness(id).await
+    })
+    .await
+}
+
 fn compact_workspace_display_path(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -7386,6 +7877,356 @@ mod tests {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn make_test_workspace_summary(
+        project_id: &str,
+        project_name: &str,
+        project_root: &str,
+        workspace_id: &str,
+        workspace_root: &str,
+        mode: WorkspaceMode,
+        updated_at_ms: i64,
+        git_branch: Option<&str>,
+    ) -> WorkspaceSummary {
+        let pid = vibex_core::ProjectId::parse(project_id).expect("project id");
+        let wid = WorkspaceId::parse(workspace_id).expect("workspace id");
+        WorkspaceSummary {
+            project: vibex_core::ProjectRecord {
+                id: pid.clone(),
+                name: project_name.to_string(),
+                root_path: project_root.to_string(),
+                created_at_ms: 100,
+                updated_at_ms,
+            },
+            workspace: vibex_core::WorkspaceRecord {
+                id: wid,
+                project_id: pid,
+                root_path: workspace_root.to_string(),
+                mode,
+                created_at_ms: 100,
+                updated_at_ms,
+            },
+            git_branch: git_branch.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn available_workspace_options_deduplicate_projects_and_map_active_worktree() {
+        let ws_main = WorkspaceId::parse("workspace_vibex_main").unwrap();
+        let ws_wt = WorkspaceId::parse("workspace_vibex_wt").unwrap();
+        let summaries = vec![
+            make_test_workspace_summary(
+                "project_vibex",
+                "vibex",
+                "/code/vibex",
+                "workspace_vibex_wt",
+                "/home/u/.vibex/worktrees/project_vibex/bot-1",
+                WorkspaceMode::VibexWorktree,
+                9_000,
+                Some("fix/forge-hub"),
+            ),
+            make_test_workspace_summary(
+                "project_vibex",
+                "vibex",
+                "/code/vibex",
+                "workspace_vibex_main",
+                "/code/vibex",
+                WorkspaceMode::CurrentCheckout,
+                1_000,
+                Some("main"),
+            ),
+            make_test_workspace_summary(
+                "project_temp",
+                "sessions",
+                "/tmp/vibex/sessions",
+                "workspace_temp",
+                "/tmp/vibex/sessions",
+                WorkspaceMode::CurrentCheckout,
+                5_000,
+                None,
+            ),
+            make_test_workspace_summary(
+                "project_bot",
+                "steward",
+                "/home/u/.vibex/bots/steward/home",
+                "workspace_bot",
+                "/home/u/.vibex/bots/steward/home",
+                WorkspaceMode::CurrentCheckout,
+                5_000,
+                Some("main"),
+            ),
+        ];
+
+        let active_repo = ForgeRepoRef {
+            kind: vibex_core::ForgeKind::GitHub,
+            host: "github.com".to_string(),
+            owner: "vibex-ai".to_string(),
+            name: "vibex".to_string(),
+            remote_name: "origin".to_string(),
+        };
+        let meta_cache = HashMap::new();
+
+        let (options, canonical_map) = build_available_workspace_options(
+            &summaries,
+            Some(&ws_wt),
+            Some(&active_repo),
+            &meta_cache,
+        );
+        assert_eq!(options.len(), 1);
+        assert_eq!(options[0].workspace_id, ws_main);
+        assert!(!options[0].is_worktree);
+        assert_eq!(options[0].repo_full_name.as_deref(), Some("vibex-ai/vibex"));
+        assert_eq!(canonical_map.get(&ws_wt), Some(&ws_main));
+
+        // Active worktree session is preserved by auto_select_fallback instead of overwritten.
+        assert_eq!(
+            resolve_fallback_workspace_selection(Some(&ws_wt), &options, &canonical_map),
+            FallbackWorkspaceDecision::KeepCurrent(ws_wt.clone())
+        );
+
+        // Unknown / deleted workspace falls back cleanly to the canonical checkout.
+        let unknown_ws = WorkspaceId::parse("workspace_deleted").unwrap();
+        assert_eq!(
+            resolve_fallback_workspace_selection(Some(&unknown_ws), &options, &canonical_map),
+            FallbackWorkspaceDecision::SelectFallback(ws_main.clone())
+        );
+        assert_eq!(
+            resolve_fallback_workspace_selection(None, &[], &HashMap::new()),
+            FallbackWorkspaceDecision::Clear
+        );
+
+        // Also backfills repo_full_name from cached metadata keyed by the active worktree id.
+        let mut wt_meta_cache = HashMap::new();
+        wt_meta_cache.insert(
+            ws_wt.clone(),
+            CachedWorkspaceMeta {
+                readiness: None,
+                capabilities: ForgeCapabilities::github(),
+                repo: Some(active_repo),
+                conventions: None,
+                fetched_at_ms: 1_000,
+            },
+        );
+        let (options_from_cache, _) =
+            build_available_workspace_options(&summaries, Some(&ws_wt), None, &wt_meta_cache);
+        assert_eq!(
+            options_from_cache[0].repo_full_name.as_deref(),
+            Some("vibex-ai/vibex")
+        );
+    }
+
+    #[test]
+    fn non_active_project_preserves_cached_repo_full_name_probed_under_worktree() {
+        let ws_a_main = WorkspaceId::parse("workspace_alpha_main").unwrap();
+        let ws_a_wt_old = WorkspaceId::parse("workspace_alpha_wt_old").unwrap();
+        let ws_a_wt_new = WorkspaceId::parse("workspace_alpha_wt_new").unwrap();
+        let ws_b_main = WorkspaceId::parse("workspace_beta_main").unwrap();
+
+        let summaries = vec![
+            make_test_workspace_summary(
+                "project_alpha",
+                "alpha",
+                "/code/alpha",
+                "workspace_alpha_main",
+                "/code/alpha",
+                WorkspaceMode::CurrentCheckout,
+                1_000,
+                Some("main"),
+            ),
+            make_test_workspace_summary(
+                "project_alpha",
+                "alpha",
+                "/code/alpha",
+                "workspace_alpha_wt_old",
+                "/home/u/.vibex/worktrees/project_alpha/wt-old",
+                WorkspaceMode::VibexWorktree,
+                2_000,
+                Some("feat/old"),
+            ),
+            make_test_workspace_summary(
+                "project_alpha",
+                "alpha",
+                "/code/alpha",
+                "workspace_alpha_wt_new",
+                "/home/u/.vibex/worktrees/project_alpha/wt-new",
+                WorkspaceMode::VibexWorktree,
+                3_000,
+                Some("feat/new"),
+            ),
+            make_test_workspace_summary(
+                "project_beta",
+                "beta",
+                "/code/beta",
+                "workspace_beta_main",
+                "/code/beta",
+                WorkspaceMode::CurrentCheckout,
+                4_000,
+                Some("main"),
+            ),
+        ];
+
+        let mut meta_cache = HashMap::new();
+        meta_cache.insert(
+            ws_a_wt_old,
+            CachedWorkspaceMeta {
+                readiness: None,
+                capabilities: ForgeCapabilities::github(),
+                repo: Some(ForgeRepoRef {
+                    kind: vibex_core::ForgeKind::GitHub,
+                    host: "github.com".to_string(),
+                    owner: "old-org".to_string(),
+                    name: "alpha".to_string(),
+                    remote_name: "origin".to_string(),
+                }),
+                conventions: None,
+                fetched_at_ms: 1_000,
+            },
+        );
+        meta_cache.insert(
+            ws_a_wt_new,
+            CachedWorkspaceMeta {
+                readiness: None,
+                capabilities: ForgeCapabilities::github(),
+                repo: Some(ForgeRepoRef {
+                    kind: vibex_core::ForgeKind::GitHub,
+                    host: "github.com".to_string(),
+                    owner: "new-org".to_string(),
+                    name: "alpha".to_string(),
+                    remote_name: "origin".to_string(),
+                }),
+                conventions: None,
+                fetched_at_ms: 5_000,
+            },
+        );
+
+        let beta_repo = ForgeRepoRef {
+            kind: vibex_core::ForgeKind::GitHub,
+            host: "github.com".to_string(),
+            owner: "vibex-ai".to_string(),
+            name: "beta".to_string(),
+            remote_name: "origin".to_string(),
+        };
+
+        // Switched active workspace to project B; project A is now non-active but must
+        // retain its most recently cached worktree repo_full_name on the canonical entry.
+        let (options, _) = build_available_workspace_options(
+            &summaries,
+            Some(&ws_b_main),
+            Some(&beta_repo),
+            &meta_cache,
+        );
+        assert_eq!(options.len(), 2);
+        assert_eq!(options[0].workspace_id, ws_a_main);
+        assert_eq!(options[0].repo_full_name.as_deref(), Some("new-org/alpha"));
+        assert_eq!(options[1].workspace_id, ws_b_main);
+        assert_eq!(options[1].repo_full_name.as_deref(), Some("vibex-ai/beta"));
+    }
+
+    #[test]
+    fn all_projects_probe_only_probes_canonical_workspace_per_project() {
+        let summaries = vec![
+            make_test_workspace_summary(
+                "project_a",
+                "alpha",
+                "/code/alpha",
+                "workspace_a_main",
+                "/code/alpha",
+                WorkspaceMode::CurrentCheckout,
+                1_000,
+                Some("main"),
+            ),
+            make_test_workspace_summary(
+                "project_a",
+                "alpha",
+                "/code/alpha",
+                "workspace_a_wt1",
+                "/home/u/.vibex/worktrees/project_a/wt1",
+                WorkspaceMode::VibexWorktree,
+                9_000,
+                Some("feat/one"),
+            ),
+            make_test_workspace_summary(
+                "project_a",
+                "alpha",
+                "/code/alpha",
+                "workspace_a_wt2",
+                "/home/u/.vibex/worktrees/project_a/wt2",
+                WorkspaceMode::VibexWorktree,
+                8_000,
+                Some("feat/two"),
+            ),
+            make_test_workspace_summary(
+                "project_b",
+                "beta",
+                "/code/beta",
+                "workspace_b_wt",
+                "/home/u/.vibex/worktrees/project_b/wt1",
+                WorkspaceMode::VibexWorktree,
+                4_000,
+                Some("main"),
+            ),
+            make_test_workspace_summary(
+                "project_temp",
+                "sessions",
+                "/tmp/vibex/sessions",
+                "workspace_temp",
+                "/tmp/vibex/sessions",
+                WorkspaceMode::CurrentCheckout,
+                5_000,
+                None,
+            ),
+        ];
+
+        let probed = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let probed_clone = probed.clone();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let targets = rt.block_on(probe_all_project_repos_with(&summaries, move |ws_id| {
+            let probed_clone = probed_clone.clone();
+            async move {
+                probed_clone
+                    .lock()
+                    .unwrap()
+                    .push(ws_id.as_str().to_string());
+                let repo_name = if ws_id.as_str() == "workspace_a_main" {
+                    "alpha"
+                } else {
+                    "beta"
+                };
+                Ok((
+                    ForgeReadiness {
+                        kind: vibex_core::ForgeKind::GitHub,
+                        host: "github.com".to_string(),
+                        binary_present: true,
+                        cli_version: Some("2.0.0".to_string()),
+                        version_supported: true,
+                        authenticated: true,
+                        active_login: Some("octocat".to_string()),
+                        missing_scopes: Vec::new(),
+                        rate_limit_reset_at_ms: None,
+                        diagnostic: None,
+                    },
+                    ForgeCapabilities::github(),
+                    Some(ForgeRepoRef {
+                        kind: vibex_core::ForgeKind::GitHub,
+                        host: "github.com".to_string(),
+                        owner: "org".to_string(),
+                        name: repo_name.to_string(),
+                        remote_name: "origin".to_string(),
+                    }),
+                ))
+            }
+        }));
+
+        let probed_ids = probed.lock().unwrap().clone();
+        assert_eq!(probed_ids, vec!["workspace_a_main", "workspace_b_wt"]);
+        assert_eq!(targets.len(), 2);
+        assert_eq!(targets[0].0.as_str(), "workspace_a_main");
+        assert_eq!(targets[1].0.as_str(), "workspace_b_wt");
+    }
+
     #[test]
     fn apply_steward_binding_refresh_preserves_identity_on_reload_and_transient_errors() {
         let remote_repo = ForgeRepoRef {
@@ -7464,5 +8305,171 @@ mod tests {
             Some(&app_identity)
         );
         assert_eq!(error_message.as_deref(), Some("temporary rpc timeout"));
+    }
+
+    #[gpui::test]
+    fn persisted_repo_hub_state_restores_emits_and_respects_interaction_guards(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_tokio::init);
+        cx.update(gpui_component::init);
+        // `ForgeHubView::new` mounts `nsh_platform_gpui::AppView`, whose background
+        // `"nsh-engine"` thread wakes GPUI's foreground queue from a foreign thread.
+        cx.executor().allow_parking();
+
+        let ws_a = WorkspaceId::parse("workspace_repo_alpha").expect("valid workspace id");
+        let ws_b = WorkspaceId::parse("workspace_repo_beta").expect("valid workspace id");
+        let saved = RepoHubUiState {
+            all_projects_scope: false,
+            active_tab: Some(RepoHubActiveTab::Branches),
+            state_filter: "merged".to_string(),
+            quick_filter: Some(RepoHubPrQuickFilter::ReviewRequested),
+            pr_sub_tab: RepoHubPrSubTab::Files,
+            selected_pr_number: Some(42),
+            selected_issue_number: Some(17),
+            selected_ci_run_id: Some(9001),
+            ci_status_filter: RepoHubCiStatusFilter::Failing,
+            ci_workflow_filter: Some("CI".to_string()),
+            selected_release_tag: Some("v0.2.1".to_string()),
+            selected_board_id: Some("board_1".to_string()),
+            git_history_all_branches: false,
+            git_history_branch_filter: Some("feat/memory".to_string()),
+            selected_commit_hash: Some("abcdef123456".to_string()),
+            steward_activity_filter: RepoHubStewardActivityFilter::WaitingApproval,
+            list_pane_width: Some(372.0),
+        };
+
+        let (hub, cx) = cx.add_window_view(|window, cx| {
+            let mut view = ForgeHubView::new(window, cx);
+            view.restore_persisted_state(
+                RepoHubTab::ChangeRequests,
+                Some(ws_a.clone()),
+                saved.clone(),
+                true,
+                cx,
+            );
+            view
+        });
+
+        type RepoHubStateEvents =
+            std::rc::Rc<std::cell::RefCell<Vec<(Option<WorkspaceId>, RepoHubUiState)>>>;
+        let events: RepoHubStateEvents = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let events_sink = events.clone();
+        let _sub = cx.update(|_, cx| {
+            cx.subscribe(&hub, move |_, event, _| {
+                if let ForgeHubEvent::StateChanged {
+                    workspace_id,
+                    state,
+                } = event
+                {
+                    events_sink
+                        .borrow_mut()
+                        .push((workspace_id.clone(), state.clone()));
+                }
+            })
+        });
+
+        // 1. Restored state round-trips through `persisted_state()`.
+        hub.read_with(cx, |view, _| {
+            assert_eq!(view.current_workspace_id(), Some(ws_a.clone()));
+            assert_eq!(view.persisted_state(), saved);
+        });
+
+        // 2. Clicking filters/tabs/width updates state and emits StateChanged.
+        hub.update(cx, |view, cx| {
+            view.handle_nsh_command(ForgeHubCommand::SelectPrSubTab(PrSubTab::Checks), cx);
+            view.handle_nsh_command(
+                ForgeHubCommand::SetCiStatusFilter(CiStatusFilter::Running),
+                cx,
+            );
+            view.handle_nsh_command(
+                ForgeHubCommand::SetCiWorkflowFilter(Some("Release".to_string())),
+                cx,
+            );
+            view.handle_nsh_command(
+                ForgeHubCommand::SetStewardActivityFilter(StewardActivityFilter::Failed),
+                cx,
+            );
+            view.handle_nsh_command(ForgeHubCommand::SetListPaneWidth(404.0), cx);
+            view.handle_nsh_command(
+                ForgeHubCommand::SelectProjectBoard("board_2".to_string()),
+                cx,
+            );
+        });
+
+        let emitted = events.borrow();
+        assert_eq!(emitted.len(), 6);
+        let (last_ws, last_state) = emitted.last().expect("emitted state");
+        assert_eq!(last_ws, &Some(ws_a.clone()));
+        assert_eq!(last_state.pr_sub_tab, RepoHubPrSubTab::Checks);
+        assert_eq!(last_state.ci_status_filter, RepoHubCiStatusFilter::Running);
+        assert_eq!(last_state.ci_workflow_filter.as_deref(), Some("Release"));
+        assert_eq!(
+            last_state.steward_activity_filter,
+            RepoHubStewardActivityFilter::Failed
+        );
+        assert_eq!(last_state.list_pane_width, Some(404.0));
+        assert_eq!(last_state.selected_board_id.as_deref(), Some("board_2"));
+        drop(emitted);
+
+        // 3. Non-forced reload does not overwrite live user interactions; forced restore does.
+        hub.update(cx, |view, cx| {
+            view.restore_persisted_state(
+                RepoHubTab::Issues,
+                Some(ws_b.clone()),
+                RepoHubUiState::default(),
+                false,
+                cx,
+            );
+        });
+        hub.read_with(cx, |view, _| {
+            assert_eq!(view.current_workspace_id(), Some(ws_a.clone()));
+            assert_eq!(view.persisted_state().pr_sub_tab, RepoHubPrSubTab::Checks);
+        });
+
+        // 4. All Projects scope preserves cross-project PR/Issue selections if anchor changes.
+        let mut all_projects_state = RepoHubUiState {
+            all_projects_scope: true,
+            active_tab: Some(RepoHubActiveTab::ChangeRequests),
+            selected_pr_number: Some(88),
+            selected_issue_number: Some(21),
+            selected_ci_run_id: Some(777),
+            ..RepoHubUiState::default()
+        };
+        all_projects_state.normalize();
+        hub.update(cx, |view, cx| {
+            view.restore_persisted_state(
+                RepoHubTab::ChangeRequests,
+                Some(ws_a.clone()),
+                all_projects_state,
+                true,
+                cx,
+            );
+            view.activate(Some(ws_b.clone()), None, false, cx);
+        });
+        hub.read_with(cx, |view, _| {
+            let snap = view.persisted_state();
+            assert!(snap.all_projects_scope);
+            assert_eq!(snap.selected_pr_number, Some(88));
+            assert_eq!(snap.selected_issue_number, Some(21));
+            assert_eq!(snap.selected_ci_run_id, None);
+        });
+
+        // 5. Switching to a single workspace clears previous workspace selections;
+        // changing default tab to Issues normalizes away "merged".
+        hub.update(cx, |view, cx| {
+            view.handle_nsh_command(ForgeHubCommand::SelectWorkspace(ws_a.clone()), cx);
+            view.state_filter = "merged".to_string();
+            view.set_default_tab(RepoHubTab::Issues, cx);
+        });
+        hub.read_with(cx, |view, _| {
+            let snap = view.persisted_state();
+            assert!(!snap.all_projects_scope);
+            assert_eq!(view.current_workspace_id(), Some(ws_a));
+            assert_eq!(snap.selected_pr_number, None);
+            assert_eq!(snap.selected_issue_number, None);
+            assert_eq!(snap.active_tab, None);
+            assert_eq!(snap.state_filter, "open");
+        });
     }
 }

@@ -1639,6 +1639,155 @@ pub fn inline_sidebar_surface(
     authored.alpha(alpha)
 }
 
+/// Window baseplate (`Desk`) fill used behind floating `Sheet` cards and
+/// borderless chrome in `WorkspaceSurfaceStyle::FloatingSheets` mode.
+///
+/// When frosted glass is enabled, returns the same calibrated translucent glass
+/// tint as [`inline_sidebar_surface`] so the left rail, left sidebar, top title
+/// bar, and inter-sheet gutters share one continuous, seamless frosted glass
+/// plane without double-compositing seams. When frosted glass is off, returns a
+/// subtly recessed tonal plate derived from the theme's `sidebar` role so
+/// elevated `Sheet` cards stand out cleanly in every light and dark palette.
+pub fn desk_surface(appearance: &AppearanceUiState, has_wallpaper: bool, is_dark: bool) -> Hsla {
+    if appearance.sidebar_frosted_glass {
+        return inline_sidebar_surface(appearance, has_wallpaper, is_dark);
+    }
+    let sidebar = semantic_color("sidebar", is_dark);
+    let page = semantic_color("background", is_dark);
+    if (sidebar.l - page.l).abs() < 0.015 {
+        let mut recessed = sidebar;
+        recessed.l = if is_dark {
+            (recessed.l - 0.022).max(0.02)
+        } else {
+            (recessed.l - 0.028).max(0.0)
+        };
+        recessed
+    } else {
+        sidebar
+    }
+}
+
+/// Surface fill for the dedicated far-left vertical Activity Rail.
+///
+/// Offsets both tonal depth and frosted-glass opacity relative to the adjacent
+/// left sidebar so the narrow icon strip reads as a distinct anchored edge in
+/// both `FloatingSheets` and `Tiled` modes across light, dark, and frosted
+/// glass palettes.
+///
+/// In `FloatingSheets` mode with frosted glass enabled, the window baseplate
+/// (`desk_surface`) already paints the continuous translucent glass layer
+/// underneath, so this returns a calibrated deepening overlay that composites
+/// over `desk_surface` without losing glass translucency.
+pub fn left_activity_rail_surface(
+    appearance: &AppearanceUiState,
+    has_wallpaper: bool,
+    floating_sheets: bool,
+    is_dark: bool,
+) -> Hsla {
+    let shift_lightness = |mut color: Hsla, dark_delta: f32, light_delta: f32| -> Hsla {
+        if is_dark {
+            color.l = if color.l >= 0.075 {
+                (color.l - dark_delta).max(0.015)
+            } else {
+                (color.l + 0.035).min(0.14)
+            };
+        } else {
+            color.l = (color.l - light_delta).max(0.0);
+        }
+        color
+    };
+
+    if floating_sheets {
+        if appearance.sidebar_frosted_glass {
+            let authored = semantic_color_for(&active_theme(model_mode(is_dark)), "sidebar");
+            let tint = shift_lightness(authored, 0.025, 0.04);
+            let overlay_alpha = if appearance.high_contrast {
+                if is_dark { 0.24 } else { 0.22 }
+            } else if is_dark {
+                0.14
+            } else {
+                0.13
+            };
+            return tint.alpha(overlay_alpha);
+        }
+        let base = desk_surface(appearance, has_wallpaper, is_dark);
+        return shift_lightness(base, 0.018, 0.024);
+    }
+
+    let mut rail = inline_sidebar_surface(appearance, has_wallpaper, is_dark);
+    if appearance.sidebar_frosted_glass {
+        rail = shift_lightness(rail, 0.016, 0.022);
+        rail.a = (rail.a + 0.05).clamp(0.24, 0.96);
+    } else {
+        rail = shift_lightness(rail, 0.018, 0.024);
+    }
+    rail
+}
+
+/// Subtle right-edge divider separating the left Activity Rail from the
+/// adjacent directory sidebar or floating sheet column.
+pub fn left_activity_rail_border_color(
+    appearance: &AppearanceUiState,
+    floating_sheets: bool,
+    is_dark: bool,
+) -> Hsla {
+    if floating_sheets || appearance.sidebar_frosted_glass {
+        let fg = semantic_color_for(&active_theme(model_mode(is_dark)), "foreground");
+        let alpha = if appearance.high_contrast {
+            0.22
+        } else if is_dark {
+            0.06
+        } else {
+            0.065
+        };
+        return fg.alpha(alpha);
+    }
+    semantic_color("border", is_dark)
+}
+
+/// Subtle hairline separating title-bar window controls from adjacent toolbar
+/// actions over a continuous frosted-glass or floating-sheet backdrop.
+pub fn window_controls_divider_color(
+    appearance: &AppearanceUiState,
+    frosted: bool,
+    is_dark: bool,
+) -> Hsla {
+    if frosted || appearance.surface_style.is_floating_sheets() {
+        let fg = semantic_color_for(&active_theme(model_mode(is_dark)), "foreground");
+        let alpha = if appearance.high_contrast {
+            0.26
+        } else if is_dark {
+            0.10
+        } else {
+            0.11
+        };
+        return fg.alpha(alpha);
+    }
+    semantic_color("border", is_dark)
+}
+
+/// Elevated `Sheet` paper fill placed over the `Desk` baseplate in
+/// `WorkspaceSurfaceStyle::FloatingSheets` mode.
+pub fn sheet_surface(is_dark: bool) -> Hsla {
+    semantic_color("background", is_dark)
+}
+
+/// Specular 1 px hairline border framing a floating `Sheet` card over the
+/// `Desk` baseplate, brightening subtly when `focused` in a split workspace.
+pub fn sheet_border_color(appearance: &AppearanceUiState, focused: bool, is_dark: bool) -> Hsla {
+    let fg = semantic_color_for(&active_theme(model_mode(is_dark)), "foreground");
+    if appearance.high_contrast {
+        return fg.alpha(if focused { 0.62 } else { 0.34 });
+    }
+    let base = fg.alpha(if is_dark { 0.095 } else { 0.085 });
+    if focused {
+        let primary = semantic_color("primary", is_dark);
+        mix(base, primary.alpha(if is_dark { 0.56 } else { 0.46 }), 0.62)
+    } else {
+        base
+    }
+}
+
 pub fn scaled_font_size(size: u16, window_scale_percent: u16) -> gpui::Pixels {
     px(f32::from(size) * f32::from(window_scale_percent) / 100.0)
 }
@@ -2479,6 +2628,35 @@ mod tests {
                 sidebar_frosted_section_surface(is_dark, true, true).a
                     > sidebar_frosted_section_surface(is_dark, true, false).a
             );
+        }
+
+        // Left activity rail separates from the adjacent sidebar in both
+        // color depth and frosted opacity across FloatingSheets and Tiled modes.
+        let frosted = AppearanceUiState::default();
+        for is_dark in [true, false] {
+            let tiled_sidebar = inline_sidebar_surface(&frosted, false, is_dark);
+            let tiled_rail = left_activity_rail_surface(&frosted, false, false, is_dark);
+            assert!(tiled_rail.a > tiled_sidebar.a && tiled_rail.a - tiled_sidebar.a <= 0.06);
+            assert!((tiled_rail.l - tiled_sidebar.l).abs() > 0.01);
+
+            let floating_overlay = left_activity_rail_surface(&frosted, false, true, is_dark);
+            assert!(floating_overlay.a > 0.08 && floating_overlay.a < 0.25);
+            assert!((floating_overlay.l - tiled_sidebar.l).abs() > 0.01);
+
+            let soft_border = left_activity_rail_border_color(&frosted, true, is_dark);
+            assert!(soft_border.a > 0.03 && soft_border.a < 0.12);
+
+            let controls_divider = window_controls_divider_color(&frosted, true, is_dark);
+            assert!(controls_divider.a > 0.06 && controls_divider.a < 0.16);
+        }
+
+        let high_contrast = AppearanceUiState {
+            high_contrast: true,
+            ..Default::default()
+        };
+        for is_dark in [true, false] {
+            let hc_divider = window_controls_divider_color(&high_contrast, true, is_dark);
+            assert!(hc_divider.a > 0.20 && hc_divider.a < 0.35);
         }
     }
 

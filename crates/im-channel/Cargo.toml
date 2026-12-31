@@ -1,6 +1,6 @@
 [package]
 name = "vibex-im-channel"
-version = "0.2.1"
+version = "0.2.2"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -27,3 +27,6 @@ vibex-db = { path = "../db" }
 axum.workspace = true
 rusqlite = { version = "0.37", features = ["bundled"] }
 tempfile = "3"
+
+[lib]
+doctest = false

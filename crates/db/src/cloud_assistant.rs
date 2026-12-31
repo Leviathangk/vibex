@@ -113,6 +113,7 @@ CREATE TABLE IF NOT EXISTS cloud_assistant_handoffs (
     idempotency_key         TEXT NOT NULL UNIQUE,
     source_bot_id           TEXT,
     source_session_id       TEXT NOT NULL,
+    source_room_id          TEXT,
     source_origin           TEXT NOT NULL,
     target_account_id       TEXT NOT NULL REFERENCES cloud_assistant_accounts(account_id) ON DELETE CASCADE,
     target_bot_id           TEXT NOT NULL,
@@ -250,7 +251,13 @@ pub(crate) fn apply_cloud_assistants_phase2(
 
     let has_plugin_id = table_has_column(conn, "cloud_assistant_accounts", "plugin_id")?;
     let has_plugin_version = table_has_column(conn, "cloud_assistant_accounts", "plugin_version")?;
-    if migration_applied(conn, VERSION)? && has_plugin_id && has_plugin_version {
+    let has_handoff_source_room_id =
+        table_has_column(conn, "cloud_assistant_handoffs", "source_room_id")?;
+    if migration_applied(conn, VERSION)?
+        && has_plugin_id
+        && has_plugin_version
+        && has_handoff_source_room_id
+    {
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_cloud_assistant_accounts_plugin
                 ON cloud_assistant_accounts(plugin_id, connection_state)",
@@ -259,6 +266,15 @@ pub(crate) fn apply_cloud_assistants_phase2(
         .map_err(storage_err(
             "migration_apply_failed",
             "failed to ensure cloud assistant plugin index",
+        ))?;
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_cloud_assistant_handoffs_room
+                ON cloud_assistant_handoffs(source_room_id, updated_at_ms DESC)",
+            [],
+        )
+        .map_err(storage_err(
+            "migration_apply_failed",
+            "failed to ensure cloud assistant room handoff index",
         ))?;
         return Ok(());
     }
@@ -290,6 +306,16 @@ pub(crate) fn apply_cloud_assistants_phase2(
             "failed to add plugin_version column to cloud_assistant_accounts",
         ))?;
     }
+    if !has_handoff_source_room_id {
+        tx.execute(
+            "ALTER TABLE cloud_assistant_handoffs ADD COLUMN source_room_id TEXT NULL",
+            [],
+        )
+        .map_err(storage_err(
+            "migration_apply_failed",
+            "failed to add source_room_id column to cloud_assistant_handoffs",
+        ))?;
+    }
     tx.execute(
         "CREATE INDEX IF NOT EXISTS idx_cloud_assistant_accounts_plugin
             ON cloud_assistant_accounts(plugin_id, connection_state)",
@@ -298,6 +324,15 @@ pub(crate) fn apply_cloud_assistants_phase2(
     .map_err(storage_err(
         "migration_apply_failed",
         "failed to create cloud assistant plugin index",
+    ))?;
+    tx.execute(
+        "CREATE INDEX IF NOT EXISTS idx_cloud_assistant_handoffs_room
+            ON cloud_assistant_handoffs(source_room_id, updated_at_ms DESC)",
+        [],
+    )
+    .map_err(storage_err(
+        "migration_apply_failed",
+        "failed to create cloud assistant room handoff index",
     ))?;
     tx.execute(
         "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at_ms) VALUES (?1, ?2, ?3)",
@@ -462,6 +497,7 @@ fn map_handoff_row(row: &Row<'_>) -> rusqlite::Result<CloudAssistantHandoffRecor
         idempotency_key: row.get("idempotency_key")?,
         source_bot_id: parse_opt_id_sql(row.get("source_bot_id")?, BotId::parse)?,
         source_session_id: parse_id_sql(row.get("source_session_id")?, VibexSessionId::parse)?,
+        source_room_id: row.get("source_room_id")?,
         source_origin: CloudAssistantHandoffOrigin::from_db_str(
             &row.get::<_, String>("source_origin")?,
         ),
@@ -1787,22 +1823,25 @@ impl CloudAssistantRepository {
         tx.execute(
             "INSERT INTO cloud_assistant_handoffs (
                 handoff_id, idempotency_key, source_bot_id, source_session_id,
-                source_origin, target_account_id, target_bot_id, remote_conversation_id,
-                title, outbound_prompt, outbound_summary, redaction_warning, phase,
-                result_summary, failure_code, failure_message, bot_wait_id,
-                expires_at_ms, redeemed_at_ms, created_at_ms, updated_at_ms
+                source_room_id, source_origin, target_account_id, target_bot_id,
+                remote_conversation_id, title, outbound_prompt, outbound_summary,
+                redaction_warning, phase, result_summary, failure_code,
+                failure_message, bot_wait_id, expires_at_ms, redeemed_at_ms,
+                created_at_ms, updated_at_ms
             ) VALUES (
                 ?1, ?2, ?3, ?4,
                 ?5, ?6, ?7, ?8,
-                ?9, ?10, ?11, ?12, ?13,
-                ?14, ?15, ?16, ?17,
-                ?18, ?19, ?20, ?21
+                ?9, ?10, ?11, ?12,
+                ?13, ?14, ?15, ?16,
+                ?17, ?18, ?19, ?20,
+                ?21, ?22
             )",
             params![
                 record.handoff_id,
                 record.idempotency_key,
                 record.source_bot_id.as_ref().map(BotId::as_str),
                 record.source_session_id.as_str(),
+                record.source_room_id,
                 record.source_origin.as_db_str(),
                 record.target_account_id.as_str(),
                 record.target_bot_id.as_str(),
@@ -1861,6 +1900,41 @@ impl CloudAssistantRepository {
         .map_err(storage_err(
             "cloud_assistant_handoff_get_failed",
             "failed to load cloud assistant handoff by idempotency key",
+        ))
+    }
+
+    /// Finds the most recently used active non-primary remote conversation
+    /// dedicated to `(target_account_id, source_room_id)` so multi-conversation
+    /// Cloud Assistants maintain room continuity without touching `primary` DM.
+    pub fn find_latest_room_conversation_id(
+        conn: &Connection,
+        target_account_id: &CloudAssistantAccountId,
+        source_room_id: &str,
+    ) -> VibexResult<Option<String>> {
+        conn.query_row(
+            "SELECT h.remote_conversation_id
+             FROM cloud_assistant_handoffs h
+             INNER JOIN cloud_assistant_conversations c
+               ON c.account_id = h.target_account_id
+              AND c.remote_conversation_id = h.remote_conversation_id
+             WHERE h.target_account_id = ?1
+               AND h.source_room_id = ?2
+               AND h.remote_conversation_id IS NOT NULL
+               AND h.remote_conversation_id != ?3
+               AND c.archived = 0
+             ORDER BY h.updated_at_ms DESC
+             LIMIT 1",
+            params![
+                target_account_id.as_str(),
+                source_room_id,
+                vibex_core::CLOUD_ASSISTANT_PRIMARY_CONVERSATION_ID,
+            ],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(storage_err(
+            "cloud_assistant_room_conv_lookup_failed",
+            "failed to look up dedicated room conversation for cloud assistant",
         ))
     }
 
@@ -2610,6 +2684,7 @@ mod tests {
             idempotency_key: "idem_1".to_string(),
             source_bot_id: Some(local_bot.id.clone()),
             source_session_id: local_session_id,
+            source_room_id: None,
             source_origin: CloudAssistantHandoffOrigin::BotAutonomous,
             target_account_id: account_id.clone(),
             target_bot_id: cloud_bot.id.clone(),
@@ -2797,5 +2872,37 @@ mod tests {
             signed_out[0].connection_state,
             CloudAssistantConnectionState::SignedOut
         );
+    }
+
+    #[test]
+    fn migration_v116_upgrades_handoffs_missing_source_room_id() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        apply_migrations(&mut conn).unwrap();
+
+        // Simulate a database migrated to v116 before `source_room_id` and
+        // `idx_cloud_assistant_handoffs_room` were added.
+        conn.execute_batch(
+            "DROP INDEX IF EXISTS idx_cloud_assistant_handoffs_room;
+             ALTER TABLE cloud_assistant_handoffs DROP COLUMN source_room_id;",
+        )
+        .unwrap();
+        assert!(!table_has_column(&conn, "cloud_assistant_handoffs", "source_room_id").unwrap());
+
+        let reapplied = apply_migrations(&mut conn).unwrap();
+        assert!(
+            reapplied.iter().any(|m| m == "116:cloud_assistants_phase2"),
+            "expected phase2 migration to re-run and add source_room_id: {reapplied:?}"
+        );
+        assert!(table_has_column(&conn, "cloud_assistant_handoffs", "source_room_id").unwrap());
+
+        let index_exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_cloud_assistant_handoffs_room'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(index_exists, 1);
     }
 }

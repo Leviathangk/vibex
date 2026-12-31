@@ -1680,9 +1680,18 @@ impl VibexWorkbench {
         let mutate_wb = entity.clone();
         let send_wb = entity.clone();
         let file_wb = entity.clone();
-        let link_wb = entity;
+        let link_wb = entity.clone();
+        let quote_wb = entity.clone();
+        let find_wb = entity;
+        let target_session_id = if self.child_agent_render_session.is_none() {
+            self.timeline.session_id.clone()
+        } else {
+            None
+        };
+        let selection_store = self.reply_card_selection_store.downgrade();
 
         let callbacks = crate::reply_cards::ReplyCardCallbacks {
+            selection_store: Some(selection_store),
             read_memory: Arc::new(move |key, cx| {
                 read_wb
                     .read_with(cx, |this, _| this.reply_cards.get(key))
@@ -1723,6 +1732,19 @@ impl VibexWorkbench {
             open_link: Arc::new(move |url, window, cx| {
                 let _ = link_wb.update(cx, |this, cx| {
                     this.open_markdown_link(&url, "", window, cx);
+                });
+            }),
+            quote_in_composer: Arc::new(move |text, window, cx| {
+                let session_id = target_session_id.clone();
+                let _ = quote_wb.update(cx, |this, cx| {
+                    this.with_session_view_for_render(session_id.as_ref(), |this| {
+                        this.quote_in_composer(&text, window, cx);
+                    });
+                });
+            }),
+            find_in_conversation: Arc::new(move |query, window, cx| {
+                let _ = find_wb.update(cx, |this, cx| {
+                    this.open_conversation_find_with_query(Some(query), window, cx);
                 });
             }),
         };
@@ -6353,6 +6375,7 @@ impl VibexWorkbench {
         // goes with it; keeping the flag would reopen the panel on return.
         self.message_schedule_open = None;
         self.message_schedule_editor = None;
+        self.close_prompt_drafts_popover(window, cx);
         // The page is a fresh start every time it is opened, so the input
         // arrives in its compact shape rather than in the reading shape the
         // previous draft left behind.
@@ -6523,10 +6546,17 @@ impl VibexWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let placeholder = if let Some(draft) = self.new_session_plugin_authoring.as_ref() {
-            plugin_authoring_input_placeholder(draft.template)
+        let placeholder: SharedString = if let Some(preview) =
+            self.active_prompt_draft_preview(&PromptDraftTarget::NewSession)
+            && self.new_session_input.read(cx).value().is_empty()
+        {
+            SharedString::from(preview.to_string())
+        } else if let Some(draft) = self.new_session_plugin_authoring.as_ref() {
+            SharedString::from(plugin_authoring_input_placeholder(draft.template))
         } else {
-            locale::strings(self.resolved_locale()).new_session_prompt_placeholder
+            SharedString::from(
+                locale::strings(self.resolved_locale()).new_session_prompt_placeholder,
+            )
         };
         self.new_session_input.update(cx, |input, cx| {
             input.set_placeholder(placeholder, window, cx)

@@ -1,6 +1,6 @@
 [package]
 name = "vibex-git"
-version = "0.2.1"
+version = "0.2.2"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -16,3 +16,7 @@ vibex-core = { path = "../core" }
 [[bin]]
 name = "vibex-git-smoke"
 path = "src/bin/vibex-git-smoke.rs"
+test = false
+
+[lib]
+doctest = false

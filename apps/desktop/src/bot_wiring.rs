@@ -989,18 +989,31 @@ impl BotShellState {
     /// Handles `BotEvent::RoomReplyCompleted`: while viewing the room, marks the
     /// streaming reply as settling so it stays rendered until the triggered room
     /// message refresh swaps in the persisted row atomically.
+    ///
+    /// Returns `true` when the completed reply carried visible content (or had
+    /// no live streaming placeholder) so silent `[[QUIET]]` completions that
+    /// only clear an empty typing indicator do not increment unread counts.
     pub fn record_room_reply_completed(
         &mut self,
         room_id: &str,
         bot_id: &BotId,
         viewing_room: bool,
-    ) {
+    ) -> bool {
         let key = (room_id.to_string(), bot_id.clone());
         if viewing_room && self.room_streaming_replies.contains_key(&key) {
+            let had_visible = self
+                .room_streaming_replies
+                .get(&key)
+                .is_none_or(|(_, text)| vibex_core::sanitize_bot_preview_text(text).is_some());
             self.settling_room_streaming_replies.insert(key);
+            had_visible
         } else {
-            self.room_streaming_replies.remove(&key);
+            let had_visible = self
+                .room_streaming_replies
+                .remove(&key)
+                .is_none_or(|(_, text)| vibex_core::sanitize_bot_preview_text(&text).is_some());
             self.settling_room_streaming_replies.remove(&key);
+            had_visible
         }
     }
 
@@ -2718,9 +2731,12 @@ impl VibexWorkbench {
                         let viewing_room = this.bot_shell.bot_mode
                             && this.bot_shell.space_target.as_ref()
                                 == Some(&BotSpaceTarget::Room(room_id.clone()));
-                        this.bot_shell
-                            .record_room_reply_completed(&room_id, &bot_id, viewing_room);
-                        if !viewing_room {
+                        let had_visible_reply = this.bot_shell.record_room_reply_completed(
+                            &room_id,
+                            &bot_id,
+                            viewing_room,
+                        );
+                        if !viewing_room && had_visible_reply {
                             *this
                                 .bot_shell
                                 .unread_room_counts
@@ -2993,6 +3009,30 @@ impl VibexWorkbench {
             || self.bot_shell.session_to_bot.contains_key(&session.id)
             || self.is_bot_home_workspace_id(&session.workspace_id)
             || self.is_bot_home_root_path(&session.workspace_root)
+    }
+
+    /// Resolves a clean user-facing display title for `session`, stripping the
+    /// legacy `"{bot_name} Home"` suffix for Bot sessions across all desktop
+    /// surfaces (tray panel, search, drafts, settings, plugins).
+    pub(super) fn display_session_title(&self, session: &AgentSession) -> String {
+        if let Some(bot) = self.bot_for_session(&session.id) {
+            let is_home = bot.home_session_id.as_ref() == Some(&session.id)
+                || self
+                    .bot_shell
+                    .home_sessions_by_bot
+                    .get(&bot.id)
+                    .and_then(|topics| topics.iter().find(|t| t.session_id == session.id))
+                    .is_some_and(|t| t.is_home);
+            return vibex_core::resolve_bot_session_display_title(
+                &session.title,
+                &bot.name,
+                is_home,
+            );
+        }
+        if self.is_bot_session_record(session) {
+            return vibex_core::resolve_bot_session_display_title(&session.title, "", true);
+        }
+        session.title.clone()
     }
 
     /// Returns workspaces and sessions with all Bot isolated `home` workspaces
@@ -5504,7 +5544,11 @@ impl VibexWorkbench {
             .bots
             .iter()
             .find(|b| b.id == bot_id)
-            .is_some_and(|b| b.archived_at_ms.is_some() || b.paused)
+            .is_some_and(|b| {
+                b.archived_at_ms.is_some()
+                    || b.paused
+                    || b.backing_kind == vibex_core::BotBackingKind::CloudAssistant
+            })
         {
             return;
         }

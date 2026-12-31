@@ -920,6 +920,22 @@ static VIBEX_ASSETS: &[(&str, &[u8])] = &[
             "/assets/icons/device-desktop.svg"
         )),
     ),
+    // Iconify `codicon:extensions` mark for Config Center surfaces.
+    (
+        "icons/vibex/extensions.svg",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/assets/icons/extensions.svg"
+        )),
+    ),
+    // Iconify `mdi:speedometer` mark for Usage Statistics surfaces.
+    (
+        "icons/vibex/speedometer.svg",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/assets/icons/speedometer.svg"
+        )),
+    ),
 ];
 
 macro_rules! bundled_icon_asset {
@@ -2951,6 +2967,9 @@ pub fn load_fonts(cx: &mut App) -> Result<AssetLoadReport, String> {
             Err(error) => last_error = Some(error),
         }
     }
+    if loaded > 0 {
+        crate::platform::bump_font_table_generation();
+    }
     if loaded == 0 {
         return Err(format!(
             "failed to load bundled desktop fonts: {}",
@@ -3053,6 +3072,8 @@ mod tests {
             "icons/vibex/message-lines-fill.svg",
             "icons/vibex/bot-circle-fill.svg",
             "icons/vibex/device-desktop.svg",
+            "icons/vibex/extensions.svg",
+            "icons/vibex/speedometer.svg",
         ] {
             let bytes = assets
                 .load(path)

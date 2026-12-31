@@ -48,11 +48,14 @@ enum PendingLaunchPresentation {
 pub const fn map_mobile_settings_target(target: WhatsNewSettingsTarget) -> SettingsPage {
     match target {
         WhatsNewSettingsTarget::General => SettingsPage::Root,
-        WhatsNewSettingsTarget::Appearance => SettingsPage::Appearance,
+        WhatsNewSettingsTarget::Appearance | WhatsNewSettingsTarget::Layout => {
+            SettingsPage::Appearance
+        }
         WhatsNewSettingsTarget::Workbench => SettingsPage::Device,
         WhatsNewSettingsTarget::Session | WhatsNewSettingsTarget::Speech => {
             SettingsPage::Conversation
         }
+        WhatsNewSettingsTarget::Notifications => SettingsPage::Notifications,
         WhatsNewSettingsTarget::About => SettingsPage::About,
     }
 }
@@ -125,6 +128,10 @@ impl WhatsNewController {
 
     pub fn is_sheet_open(&self) -> bool {
         self.sheet_open.get_untracked()
+    }
+
+    pub fn sheet_open(&self) -> Signal<bool> {
+        self.sheet_open
     }
 
     /// Evaluates whether this launch should display a What's New sheet or
@@ -486,6 +493,10 @@ mod tests {
             SettingsPage::Appearance
         );
         assert_eq!(
+            map_mobile_settings_target(WhatsNewSettingsTarget::Layout),
+            SettingsPage::Appearance
+        );
+        assert_eq!(
             map_mobile_settings_target(WhatsNewSettingsTarget::Workbench),
             SettingsPage::Device
         );
@@ -496,6 +507,10 @@ mod tests {
         assert_eq!(
             map_mobile_settings_target(WhatsNewSettingsTarget::Speech),
             SettingsPage::Conversation
+        );
+        assert_eq!(
+            map_mobile_settings_target(WhatsNewSettingsTarget::Notifications),
+            SettingsPage::Notifications
         );
         assert_eq!(
             map_mobile_settings_target(WhatsNewSettingsTarget::About),

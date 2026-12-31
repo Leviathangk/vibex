@@ -701,7 +701,9 @@ pub fn is_internal_provenance_envelope_text(text: &str) -> bool {
         return false;
     };
     if first_line.starts_with("[From Worker Coordinator · ")
+        || first_line.starts_with("[From Remote Worker Coordinator · ")
         || first_line.starts_with("[From Routine: ")
+        || (first_line.starts_with("[Group Chat: ") && first_line.contains(" · You are: @"))
     {
         return true;
     }
@@ -722,22 +724,54 @@ pub fn is_internal_provenance_envelope_text(text: &str) -> bool {
                 kind_token,
                 "routine"
                     | "worker_wake"
+                    | "remote_worker_wake"
+                    | "worker_resume_digest"
                     | "github_steward_event"
+                    | "gitlab_steward_event"
+                    | "forgejo_steward_event"
+                    | "gitee_steward_event"
+                    | "bitbucket_steward_event"
                     | "forge_steward_event"
                     | "check_back"
                     | "dream"
                     | "first_look_greeting"
                     | "bot_first_look_greeting"
+                    | "direct_topic_kickoff"
+                    | "quota_resume"
+                    | "watch_pr"
+                    | "watch_pr_autofix"
                     | "delegation_report"
                     | "wait_fired"
                     | "bot_wait"
-            ) || ((first_line.ends_with('…') || first_line.ends_with("..."))
-                && (after_sender.starts_with("github_steward_")
-                    || after_sender.starts_with("forge_steward_")
-                    || after_sender.starts_with("worker_wake")
-                    || after_sender.starts_with("routine")
-                    || after_sender.starts_with("check_back")
-                    || after_sender.starts_with("delegation_")))
+                    | "peer_message"
+                    | "peer_bot_handoff"
+                    | "peer_collab_result"
+                    | "peer_reply"
+                    | "remote_bot_room"
+                    | "bot_room_handoff"
+                    | "cloud_assistant_handoff_result"
+            ) || kind_token.starts_with("peer_bot:")
+                || ((first_line.ends_with('…') || first_line.ends_with("..."))
+                    && (after_sender.starts_with("github_steward_")
+                        || after_sender.starts_with("gitlab_steward_")
+                        || after_sender.starts_with("forgejo_steward_")
+                        || after_sender.starts_with("gitee_steward_")
+                        || after_sender.starts_with("bitbucket_steward_")
+                        || after_sender.starts_with("forge_steward_")
+                        || after_sender.starts_with("worker_wake")
+                        || after_sender.starts_with("remote_worker_")
+                        || after_sender.starts_with("worker_resume_")
+                        || after_sender.starts_with("routine")
+                        || after_sender.starts_with("check_back")
+                        || after_sender.starts_with("direct_topic_")
+                        || after_sender.starts_with("quota_resume")
+                        || after_sender.starts_with("watch_pr")
+                        || after_sender.starts_with("delegation_")
+                        || after_sender.starts_with("peer_collab_")
+                        || after_sender.starts_with("peer_bot")
+                        || after_sender.starts_with("remote_bot_room")
+                        || after_sender.starts_with("bot_room_handoff")
+                        || after_sender.starts_with("cloud_assistant_")))
             {
                 return true;
             }
@@ -765,8 +799,12 @@ pub fn sanitize_bot_preview_text(raw: &str) -> Option<String> {
     if is_internal_provenance_envelope_text(raw) {
         return None;
     }
-    let cleaned = raw.replace("[[NEXT]]", " ").replace("[[next]]", " ");
-    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let bubbles = split_bot_message_bubbles(raw);
+    if bubbles.is_empty() {
+        return None;
+    }
+    let joined = bubbles.join(" ");
+    let collapsed = joined.split_whitespace().collect::<Vec<_>>().join(" ");
     if collapsed.is_empty()
         || is_bot_quiet_reply(&collapsed)
         || is_internal_provenance_envelope_text(&collapsed)
@@ -964,6 +1002,46 @@ pub enum BotSessionKind {
     CloudMirror,
 }
 
+impl BotSessionKind {
+    /// Returns `true` when this Bot session kind is an internal background
+    /// execution session rather than a direct user conversation.
+    pub const fn is_internal_background(self) -> bool {
+        matches!(
+            self,
+            Self::RoutineRun
+                | Self::LookAroundRun
+                | Self::TidyUpRun
+                | Self::StandbyTopic
+                | Self::PeerConsult
+        )
+    }
+
+    /// Returns `true` when standalone terminal turn notifications
+    /// (`TurnCompleted` / `TurnFailed`), Live Updates cards, and direct Bot
+    /// unread counters must be suppressed for this session kind.
+    ///
+    /// - Background kinds (`RoutineRun`, `LookAroundRun`, `TidyUpRun`,
+    ///   `StandbyTopic`, `PeerConsult`) are internal execution sessions.
+    /// - `Thread` is a per-Bot backing session inside a multi-Bot `BotRoom`
+    ///   (rooms surface replies via room events rather than raw thread sessions).
+    /// - `ImThread` delivers replies directly to the bound external IM platform.
+    ///
+    /// Blocking attention notifications (`ApprovalRequired` / `InputRequired`)
+    /// are unaffected so permission cards still reach every surface.
+    pub const fn suppresses_terminal_notifications(self) -> bool {
+        matches!(
+            self,
+            Self::Thread
+                | Self::ImThread
+                | Self::RoutineRun
+                | Self::LookAroundRun
+                | Self::TidyUpRun
+                | Self::StandbyTopic
+                | Self::PeerConsult
+        )
+    }
+}
+
 /// Association between a Bot and an underlying `AgentSession`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1081,6 +1159,8 @@ pub struct BotItemQuestion {
     pub prompt: String,
     #[serde(default)]
     pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<VibexSessionId>,
     #[serde(default)]
     pub worker_session_id: Option<VibexSessionId>,
     #[serde(default)]
@@ -3106,6 +3186,92 @@ pub fn is_bot_home_root_path(raw_path: &str, vibex_home: Option<&std::path::Path
     false
 }
 
+/// Strips a legacy trailing `" Home"` suffix (case-insensitive) from a Bot
+/// session title when the preceding name is non-empty.
+pub fn strip_legacy_bot_home_suffix(title: &str) -> Option<&str> {
+    let trimmed = title.trim();
+    if trimmed.len() <= 5 {
+        return None;
+    }
+    let split_at = trimmed.len() - 5;
+    if !trimmed.is_char_boundary(split_at) {
+        return None;
+    }
+    let (prefix, suffix) = trimmed.split_at(split_at);
+    if suffix.eq_ignore_ascii_case(" home") {
+        let cleaned = prefix.trim();
+        if !cleaned.is_empty() {
+            return Some(cleaned);
+        }
+    }
+    None
+}
+
+/// Returns `true` when `title` is empty or matches a default/legacy placeholder
+/// title for `bot_name`'s direct Home or Topic session (including `"{bot_name}"`,
+/// legacy `"{bot_name} Home"`, `"{bot_name} Topic"`, `"Home"`, or `"Topic"`).
+pub fn is_default_bot_home_title(title: &str, bot_name: &str) -> bool {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let bot_trimmed = bot_name.trim();
+    if !bot_trimmed.is_empty() {
+        let expected_home = format!("{bot_trimmed} Home");
+        let expected_topic = format!("{bot_trimmed} Topic");
+        if trimmed.eq_ignore_ascii_case(bot_trimmed)
+            || trimmed.eq_ignore_ascii_case(&expected_home)
+            || trimmed.eq_ignore_ascii_case(&expected_topic)
+        {
+            return true;
+        }
+    }
+    trimmed.eq_ignore_ascii_case("home") || trimmed.eq_ignore_ascii_case("topic")
+}
+
+/// Resolves a clean user-facing display title for a Bot session across general
+/// Vibex surfaces (tray panel, search, usage, notifications, TUI, mobile).
+///
+/// Never exposes the legacy `"{bot_name} Home"` suffix: a Bot's Home session
+/// (or any session still carrying a default Home/Topic placeholder) resolves
+/// cleanly to the Bot's live name, while user-named sub-topics preserve their
+/// custom title.
+pub fn resolve_bot_session_display_title(raw_title: &str, bot_name: &str, is_home: bool) -> String {
+    let trimmed = raw_title.trim();
+    let bot_trimmed = bot_name.trim();
+
+    if is_home {
+        if !bot_trimmed.is_empty()
+            && (is_default_bot_home_title(trimmed, bot_trimmed)
+                || strip_legacy_bot_home_suffix(trimmed).is_some()
+                || is_internal_provenance_envelope_text(trimmed))
+        {
+            return bot_trimmed.to_string();
+        }
+        if let Some(stripped) = strip_legacy_bot_home_suffix(trimmed) {
+            return stripped.to_string();
+        }
+        if !trimmed.is_empty() && !is_internal_provenance_envelope_text(trimmed) {
+            return trimmed.to_string();
+        }
+        return bot_trimmed.to_string();
+    }
+
+    if !bot_trimmed.is_empty()
+        && (is_default_bot_home_title(trimmed, bot_trimmed)
+            || is_internal_provenance_envelope_text(trimmed))
+    {
+        return bot_trimmed.to_string();
+    }
+    if let Some(stripped) = strip_legacy_bot_home_suffix(trimmed) {
+        return stripped.to_string();
+    }
+    if !trimmed.is_empty() && !is_internal_provenance_envelope_text(trimmed) {
+        return trimmed.to_string();
+    }
+    bot_trimmed.to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3146,6 +3312,45 @@ mod tests {
         let encoded = serde_json::to_string(&record).unwrap();
         let decoded: BotRecord = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, record);
+    }
+
+    #[test]
+    fn bot_session_display_title_strips_legacy_home_suffix_and_preserves_topics() {
+        assert_eq!(strip_legacy_bot_home_suffix("胶囊 Home"), Some("胶囊"));
+        assert_eq!(strip_legacy_bot_home_suffix("小猫 home"), Some("小猫"));
+        assert_eq!(strip_legacy_bot_home_suffix("Home"), None);
+        assert_eq!(strip_legacy_bot_home_suffix("胶囊"), None);
+
+        assert!(is_default_bot_home_title("胶囊", "胶囊"));
+        assert!(is_default_bot_home_title("胶囊 Home", "胶囊"));
+        assert!(is_default_bot_home_title("胶囊 Topic", "胶囊"));
+        assert!(is_default_bot_home_title("Home", "胶囊"));
+        assert!(!is_default_bot_home_title("发布周报", "胶囊"));
+
+        assert_eq!(
+            resolve_bot_session_display_title("胶囊 Home", "胶囊", true),
+            "胶囊"
+        );
+        assert_eq!(
+            resolve_bot_session_display_title("小猫 Home", "橘猫", true),
+            "橘猫"
+        );
+        assert_eq!(
+            resolve_bot_session_display_title("胶囊 Home", "", true),
+            "胶囊"
+        );
+        assert_eq!(
+            resolve_bot_session_display_title("胶囊", "胶囊", true),
+            "胶囊"
+        );
+        assert_eq!(
+            resolve_bot_session_display_title("发布周报", "小猫", false),
+            "发布周报"
+        );
+        assert_eq!(
+            resolve_bot_session_display_title("小猫 Home", "小猫", false),
+            "小猫"
+        );
     }
 
     #[test]
@@ -3618,15 +3823,61 @@ mod tests {
         assert_eq!(sanitize_bot_preview_text("[[QUIET]]"), None);
         assert_eq!(sanitize_bot_preview_text("  [[quiet]] \n"), None);
         assert_eq!(
+            sanitize_bot_preview_text("[[QUIET]]\n[[NEXT]]\n[[QUIET]]"),
+            None
+        );
+        assert_eq!(sanitize_bot_preview_text("[[Next]]"), None);
+        assert_eq!(
             sanitize_bot_preview_text(
                 "[From GitHub:vibex-ai/vibex (stillmoon) · github_steward_event · authority=info_only]\nhello"
             ),
             None
         );
         assert_eq!(
+            sanitize_bot_preview_text(
+                "[Group Chat: Eng Room · You are: @Steward · Lead: @Lead · Members: @Steward]\n[Room rules]"
+            ),
+            None
+        );
+        assert!(is_internal_provenance_envelope_text(
+            "[From GitLab:team/repo · gitlab_steward_ev…"
+        ));
+        assert!(is_internal_provenance_envelope_text(
+            "[From Remote Worker Coordinator · job-9] done"
+        ));
+        assert!(is_internal_provenance_envelope_text(
+            "[From OpsBot@gpu-box · peer_bot:consult · …"
+        ));
+        assert!(is_internal_provenance_envelope_text(
+            "[From Cloud Assistant · cloud_assistant_handoff_res…"
+        ));
+        assert_eq!(
             sanitize_bot_preview_text("First line[[NEXT]]Second\nline"),
             Some("First line Second line".to_string())
         );
+
+        assert!(!BotSessionKind::Home.suppresses_terminal_notifications());
+        assert!(!BotSessionKind::CloudMirror.suppresses_terminal_notifications());
+        for kind in [
+            BotSessionKind::Thread,
+            BotSessionKind::ImThread,
+            BotSessionKind::RoutineRun,
+            BotSessionKind::LookAroundRun,
+            BotSessionKind::TidyUpRun,
+            BotSessionKind::StandbyTopic,
+            BotSessionKind::PeerConsult,
+        ] {
+            assert!(
+                kind.suppresses_terminal_notifications(),
+                "{kind:?} must suppress standalone terminal notifications"
+            );
+        }
+        assert!(BotSessionKind::RoutineRun.is_internal_background());
+        assert!(BotSessionKind::LookAroundRun.is_internal_background());
+        assert!(BotSessionKind::TidyUpRun.is_internal_background());
+        assert!(BotSessionKind::StandbyTopic.is_internal_background());
+        assert!(BotSessionKind::PeerConsult.is_internal_background());
+        assert!(!BotSessionKind::Home.is_internal_background());
     }
 
     #[test]
@@ -3676,5 +3927,43 @@ mod tests {
         let entry_json = serde_json::to_value(&entry).expect("serialize needs_you entry");
         assert!(entry_json.get("questionDetail").is_none());
         assert!(entry_json.get("linkedPrUrl").is_none());
+    }
+
+    #[test]
+    fn bot_item_question_serde_session_id_backward_compat_and_roundtrip() {
+        // Legacy serialized question_json without `sessionId` deserializes cleanly.
+        let legacy_json = serde_json::json!({
+            "prompt": "Proceed with deployment?",
+            "detail": "All checks are green.",
+            "workerSessionId": null,
+            "approvalRequestId": null,
+            "options": ["Proceed", "Hold"]
+        });
+        let legacy: BotItemQuestion =
+            serde_json::from_value(legacy_json).expect("deserialize legacy BotItemQuestion");
+        assert_eq!(legacy.prompt, "Proceed with deployment?");
+        assert_eq!(legacy.detail.as_deref(), Some("All checks are green."));
+        assert_eq!(legacy.session_id, None);
+        assert_eq!(legacy.options, vec!["Proceed", "Hold"]);
+
+        // None `session_id` is omitted from serialized JSON.
+        let legacy_ser = serde_json::to_value(&legacy).expect("serialize legacy BotItemQuestion");
+        assert!(legacy_ser.get("sessionId").is_none());
+
+        // Populated `session_id` round-trips cleanly under camelCase `sessionId`.
+        let asking_sid = VibexSessionId::new();
+        let with_session = BotItemQuestion {
+            prompt: "Choose rollout strategy".to_string(),
+            detail: Some("Canary or full rollout?".to_string()),
+            session_id: Some(asking_sid.clone()),
+            worker_session_id: None,
+            approval_request_id: None,
+            options: vec!["Canary".to_string(), "Full".to_string()],
+        };
+        let encoded = serde_json::to_value(&with_session).expect("serialize BotItemQuestion");
+        assert_eq!(encoded["sessionId"], asking_sid.as_str());
+        let decoded: BotItemQuestion =
+            serde_json::from_value(encoded).expect("deserialize BotItemQuestion with sessionId");
+        assert_eq!(decoded, with_session);
     }
 }

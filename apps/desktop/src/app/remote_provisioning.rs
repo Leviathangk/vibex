@@ -2230,6 +2230,13 @@ impl VibexWorkbench {
         let _ = self.ensure_local_speech_service(cx);
         self.backend = Some(facade.clone());
         let restored_workbench = self.restore_authority_workbench_state(&sidebar_authority, cx);
+        if !restored_workbench && let Some(mirror) = self.sidebar_mirrors.get(&runtime_id) {
+            let (_, _, mirrored_contexts) = mirror.to_projection_inputs();
+            self.workspace_contexts = mirrored_contexts
+                .into_iter()
+                .filter(|(_, context)| context.git_available)
+                .collect();
+        }
         self.sync_agent_tool_state(cx);
         self.attach_remote_event_stream(backend, cx);
         self.load_agent_overview(cx);
@@ -5284,8 +5291,25 @@ impl VibexWorkbench {
                 .update(cx, |management, cx| management.clear_runtime(cx));
             self.usage_view
                 .update(cx, |usage, cx| usage.clear_backend(cx));
-            self.forge_hub_view
-                .update(cx, |hub, cx| hub.clear_backend(cx));
+            let repo_hub_default_tab =
+                repo_hub_tab_from_default(self.ui_state.workbench.repo_hub_default_tab);
+            let repo_hub_workspace_id = self
+                .ui_state
+                .workbench
+                .repo_hub_workspace_id
+                .as_deref()
+                .and_then(|id| vibex_core::WorkspaceId::parse(id).ok());
+            let repo_hub_state = self.ui_state.workbench.repo_hub.clone();
+            self.forge_hub_view.update(cx, |hub, cx| {
+                hub.clear_backend(cx);
+                hub.restore_persisted_state(
+                    repo_hub_default_tab,
+                    repo_hub_workspace_id,
+                    repo_hub_state,
+                    true,
+                    cx,
+                );
+            });
             self.workflow_flowchart_view
                 .update(cx, |wf, cx| wf.set_backend(None, cx));
             self.reset_authority_state(cx);
@@ -9625,7 +9649,7 @@ impl VibexWorkbench {
                 id: session.id.clone(),
                 workspace_id: session.workspace_id.clone(),
                 project_id: session.project_id.clone(),
-                title: session.title.clone(),
+                title: self.display_session_title(session),
                 agent_id: session.agent_id.to_string(),
                 state: state_str.to_string(),
                 created_at_ms: session.created_at_ms,
@@ -9758,6 +9782,7 @@ impl VibexWorkbench {
                 .to_remote();
             snapshot.vibex_bot_enabled = self.ui_state.bot_sidebar.enabled;
             snapshot.repo_hub_enabled = true;
+            snapshot.workflows_enabled = self.ui_state.developer.workflows_beta;
             self.sidebar_mirrors
                 .update_organization(LOCAL_RUNTIME_ID, snapshot);
             self.sidebar_store.invalidate_projection(LOCAL_RUNTIME_ID);
@@ -9796,6 +9821,7 @@ impl VibexWorkbench {
                 .to_remote();
             snapshot.vibex_bot_enabled = self.ui_state.bot_sidebar.enabled;
             snapshot.repo_hub_enabled = true;
+            snapshot.workflows_enabled = self.ui_state.developer.workflows_beta;
             self.sidebar_mirrors
                 .update_organization(LOCAL_RUNTIME_ID, snapshot);
             self.sidebar_store.invalidate_projection(LOCAL_RUNTIME_ID);
@@ -10962,6 +10988,19 @@ impl VibexWorkbench {
         }
 
         if target_id == LOCAL_RUNTIME_ID {
+            let returning_from_remote = self
+                .config_bound_runtime_id
+                .as_deref()
+                .is_some_and(|id| id != LOCAL_RUNTIME_ID);
+            let repo_hub_default_tab =
+                repo_hub_tab_from_default(self.ui_state.workbench.repo_hub_default_tab);
+            let repo_hub_workspace_id = self
+                .ui_state
+                .workbench
+                .repo_hub_workspace_id
+                .as_deref()
+                .and_then(|id| vibex_core::WorkspaceId::parse(id).ok());
+            let repo_hub_state = self.ui_state.workbench.repo_hub.clone();
             if let Some(runtime) = self.runtime.clone()
                 && self.local_attached.is_none()
             {
@@ -10974,8 +11013,16 @@ impl VibexWorkbench {
                 self.sync_management_pairing_context_inner(false, cx);
                 self.management_view
                     .update(cx, |management, cx| management.set_runtime(runtime, cx));
-                self.forge_hub_view
-                    .update(cx, |hub, cx| hub.set_backend(Arc::new(facade.clone()), cx));
+                self.forge_hub_view.update(cx, |hub, cx| {
+                    hub.restore_persisted_state(
+                        repo_hub_default_tab,
+                        repo_hub_workspace_id,
+                        repo_hub_state,
+                        returning_from_remote,
+                        cx,
+                    );
+                    hub.set_backend(Arc::new(facade.clone()), cx);
+                });
                 self.workflow_flowchart_view
                     .update(cx, |wf, cx| wf.set_backend(Some(facade), cx));
             } else if let Some(facade) = self.backend_facade_for_runtime(LOCAL_RUNTIME_ID) {
@@ -10984,8 +11031,16 @@ impl VibexWorkbench {
                 self.management_view.update(cx, |management, cx| {
                     management.set_backend(facade.clone(), cx)
                 });
-                self.forge_hub_view
-                    .update(cx, |hub, cx| hub.set_backend(Arc::new(facade.clone()), cx));
+                self.forge_hub_view.update(cx, |hub, cx| {
+                    hub.restore_persisted_state(
+                        repo_hub_default_tab,
+                        repo_hub_workspace_id,
+                        repo_hub_state,
+                        returning_from_remote,
+                        cx,
+                    );
+                    hub.set_backend(Arc::new(facade.clone()), cx);
+                });
                 self.workflow_flowchart_view
                     .update(cx, |wf, cx| wf.set_backend(Some(facade), cx));
             }
@@ -11037,44 +11092,51 @@ impl VibexWorkbench {
     /// Pushes the active [`UsageRuntimeFilter`]'s online backend set to
     /// [`UsageView`] so `All instances` aggregates usage across every online
     /// machine while a single-instance filter queries only that host.
+    pub(in crate::app) fn all_usage_backend_bindings(
+        &self,
+    ) -> Vec<(crate::usage::UsageBackendKey, BackendFacade)> {
+        let mut list = Vec::new();
+        if let Some(local) = self.backend_binding_for_runtime(LOCAL_RUNTIME_ID) {
+            list.push(local);
+        }
+        for rt in &self.runtime_registry.runtimes {
+            if let Some(remote) = self.backend_binding_for_runtime(&rt.id) {
+                list.push(remote);
+            }
+        }
+        if list.is_empty()
+            && let Some(remote) = self.remote_client.as_ref()
+        {
+            list.push((
+                crate::usage::UsageBackendKey::new(
+                    remote.runtime_id.clone(),
+                    Arc::as_ptr(&remote.backend) as usize,
+                ),
+                remote.backend.facade(),
+            ));
+        }
+        list
+    }
+
     pub(in crate::app) fn sync_usage_view_backends(&mut self, cx: &mut Context<Self>) {
         let resolved = self
             .usage_runtime_filter
             .resolved(|id| self.runtime_registry.remote(id).is_some());
         self.usage_runtime_filter = resolved.clone();
 
+        let all_bindings = self.all_usage_backend_bindings();
         let bindings: Vec<(crate::usage::UsageBackendKey, BackendFacade)> = match resolved {
-            UsageRuntimeFilter::All => {
-                let mut list = Vec::new();
-                if let Some(local) = self.backend_binding_for_runtime(LOCAL_RUNTIME_ID) {
-                    list.push(local);
-                }
-                for rt in &self.runtime_registry.runtimes {
-                    if let Some(remote) = self.backend_binding_for_runtime(&rt.id) {
-                        list.push(remote);
-                    }
-                }
-                if list.is_empty()
-                    && let Some(remote) = self.remote_client.as_ref()
-                {
-                    list.push((
-                        crate::usage::UsageBackendKey::new(
-                            remote.runtime_id.clone(),
-                            Arc::as_ptr(&remote.backend) as usize,
-                        ),
-                        remote.backend.facade(),
-                    ));
-                }
-                list
-            }
+            UsageRuntimeFilter::All => all_bindings.clone(),
             UsageRuntimeFilter::Instance(ref runtime_id) => self
                 .backend_binding_for_runtime(runtime_id)
                 .into_iter()
                 .collect(),
         };
 
-        self.usage_view
-            .update(cx, |usage, cx| usage.sync_backends(bindings, cx));
+        self.usage_view.update(cx, |usage, cx| {
+            usage.sync_today_backends(all_bindings, cx);
+            usage.sync_backends(bindings, cx);
+        });
     }
 
     /// Renders the compact inline `InstanceScopePicker` pill in the top bar
@@ -11466,7 +11528,7 @@ impl VibexWorkbench {
                     project_id: session.project_id.clone(),
                     runtime_name: runtime_name.clone(),
                     is_local,
-                    title: session.title.clone(),
+                    title: self.display_session_title(session),
                     agent_id: session.agent_id.to_string(),
                     is_error: row_state == AgentSessionState::Error,
                     updated_at_ms: session.updated_at_ms,

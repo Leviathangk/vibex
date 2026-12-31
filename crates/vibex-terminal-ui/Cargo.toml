@@ -1,6 +1,6 @@
 [package]
 name = "vibex-terminal-ui"
-version = "0.2.1"
+version = "0.2.2"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -12,3 +12,6 @@ vibex-core = { path = "../core" }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 alacritty_terminal.workspace = true
+
+[lib]
+doctest = false

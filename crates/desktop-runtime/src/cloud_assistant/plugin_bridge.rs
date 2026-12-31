@@ -16,7 +16,7 @@
 //! 4. `stdio` MCP connectors run inside an isolated per-account directory under
 //!    `<vibex_home>/cloud-assistants/<account_id>/` — never a project workspace.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex as StdMutex, Weak};
@@ -79,6 +79,11 @@ pub struct PluginCloudAssistantBridge {
     plugin_version: String,
     connector_id: CloudAssistantConnectorId,
     contribution: PluginCloudAssistantContribution,
+    description: String,
+    description_locales: BTreeMap<String, String>,
+    icon_data_uri: Option<String>,
+    icon_light_data_uri: Option<String>,
+    icon_dark_data_uri: Option<String>,
     allowed_hosts: Vec<String>,
     vibex_use: Weak<VibexUseService>,
     http: reqwest::Client,
@@ -96,6 +101,26 @@ impl PluginCloudAssistantBridge {
     ) -> VibexResult<Self> {
         let connector_id = contribution.connector_id(&plugin.plugin_id)?;
         let allowed_hosts = extract_allowed_hosts(&plugin.manifest, &contribution);
+        let description = if !plugin.manifest.description.trim().is_empty() {
+            plugin.manifest.description.clone()
+        } else {
+            contribution.description.clone()
+        };
+        let description_locales = plugin.manifest.description_locales.clone();
+        let plugin_svc = PluginConfigService::new(home_dir.clone(), db_path.clone());
+        let loaded_icon = plugin_svc.load_installed_plugin_icon_with_fallback(
+            &plugin.plugin_id,
+            contribution.icon.as_deref(),
+        );
+        let icon_data_uri = loaded_icon
+            .as_ref()
+            .and_then(|icon| encode_icon_data_uri(icon.mime.as_deref(), &icon.bytes));
+        let icon_light_data_uri = loaded_icon
+            .as_ref()
+            .and_then(|icon| encode_icon_data_uri(icon.light_mime.as_deref(), &icon.light_bytes));
+        let icon_dark_data_uri = loaded_icon
+            .as_ref()
+            .and_then(|icon| encode_icon_data_uri(icon.dark_mime.as_deref(), &icon.dark_bytes));
         let http = reqwest::Client::builder()
             .timeout(PLUGIN_CALL_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
@@ -126,6 +151,11 @@ impl PluginCloudAssistantBridge {
             plugin_version: plugin.installed_version.clone(),
             connector_id,
             contribution,
+            description,
+            description_locales,
+            icon_data_uri,
+            icon_light_data_uri,
+            icon_dark_data_uri,
             allowed_hosts,
             vibex_use,
             http,
@@ -560,7 +590,7 @@ impl PluginCloudAssistantBridge {
             "params": {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {},
-                "clientInfo": { "name": "vibex-cloud-assistant", "version": "0.2.1" }
+                "clientInfo": { "name": "vibex-cloud-assistant", "version": env!("CARGO_PKG_VERSION") }
             }
         });
         let initialized_note = json!({
@@ -808,7 +838,8 @@ impl CloudAssistantConnector for PluginCloudAssistantBridge {
         CloudAssistantConnectorSummary {
             connector_id: self.connector_id.clone(),
             display_name: self.contribution.display_name.clone(),
-            description: self.contribution.description.clone(),
+            description: self.description.clone(),
+            description_locales: self.description_locales.clone(),
             auth_kind: self.contribution.auth.kind,
             capabilities: self.capabilities(),
             account_help_url: self.contribution.auth.account_help_url.clone(),
@@ -817,6 +848,9 @@ impl CloudAssistantConnector for PluginCloudAssistantBridge {
             plugin_id: Some(self.plugin_id.as_str().to_string()),
             allowed_hosts: self.allowed_hosts.clone(),
             oauth_connected,
+            icon_data_uri: self.icon_data_uri.clone(),
+            icon_light_data_uri: self.icon_light_data_uri.clone(),
+            icon_dark_data_uri: self.icon_dark_data_uri.clone(),
         }
     }
 
@@ -851,6 +885,13 @@ impl CloudAssistantConnector for PluginCloudAssistantBridge {
             .is_none_or(|s| s.trim().is_empty())
         {
             caps.asleep_check = false;
+        }
+        if exec
+            .download_attachment_tool
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            caps.attachment_download = true;
         }
         caps
     }
@@ -1122,6 +1163,7 @@ impl CloudAssistantConnector for PluginCloudAssistantBridge {
         max_bytes: usize,
     ) -> Result<Vec<u8>, CloudConnectorError> {
         let cap = max_bytes.min(CLOUD_ASSISTANT_MAX_ATTACHMENT_BYTES);
+        let trimmed_source = source.trim();
         let Some(tool) = self
             .contribution
             .execution
@@ -1130,17 +1172,17 @@ impl CloudAssistantConnector for PluginCloudAssistantBridge {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         else {
-            if self.contribution.capabilities.attachment_download
-                && source.trim().starts_with("https://")
-            {
-                return self.fetch_public_https_attachment(source.trim(), cap).await;
+            if trimmed_source.starts_with("https://") {
+                return self
+                    .fetch_public_https_attachment(trimmed_source, cap)
+                    .await;
             }
             return Err(CloudConnectorError::Unsupported(
                 "This connector does not support attachment downloads".to_string(),
             ));
         };
-        if source.starts_with("http://") || source.starts_with("https://") {
-            let _ = validate_public_https_url(source)
+        if trimmed_source.starts_with("http://") || trimmed_source.starts_with("https://") {
+            let _ = validate_public_https_url(trimmed_source)
                 .map_err(|err| CloudConnectorError::SsrfBlocked(err.message))?;
         }
         let val = self
@@ -1148,21 +1190,56 @@ impl CloudAssistantConnector for PluginCloudAssistantBridge {
                 ctx,
                 tool,
                 json!({
-                    "source": source,
+                    "source": trimmed_source,
                     "maxBytes": cap,
                 }),
                 false,
             )
             .await?;
-        let b64 = first_non_empty_str(&val, &["dataBase64", "data_base64", "base64", "data"])
-            .or_else(|| val.as_str().map(ToString::to_string))
-            .ok_or_else(|| {
-                CloudConnectorError::Refused(
-                    "Connector fetchAttachment response is missing base64 data".to_string(),
-                )
-            })?;
+        let raw_b64 = first_non_empty_str(
+            &val,
+            &[
+                "dataBase64",
+                "data_base64",
+                "base64",
+                "contentBase64",
+                "dataUrl",
+                "data_url",
+                "data",
+            ],
+        )
+        .or_else(|| {
+            val.as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+        });
+        let Some(raw_b64) = raw_b64 else {
+            if let Some(download_url) =
+                first_non_empty_str(&val, &["downloadUrl", "download_url", "url"])
+                    .filter(|u| u.starts_with("https://"))
+            {
+                return self.fetch_public_https_attachment(&download_url, cap).await;
+            }
+            return Err(CloudConnectorError::Refused(
+                "Connector fetchAttachment response is missing base64 data".to_string(),
+            ));
+        };
+        let b64_slice = if raw_b64.starts_with("data:")
+            && let Some((_, payload)) = raw_b64.split_once(";base64,")
+        {
+            payload
+        } else if raw_b64.starts_with("https://") {
+            return self.fetch_public_https_attachment(&raw_b64, cap).await;
+        } else {
+            raw_b64.as_str()
+        };
+        let compact_b64: String = b64_slice
+            .chars()
+            .filter(|ch| !ch.is_ascii_whitespace())
+            .collect();
         let bytes = base64::engine::general_purpose::STANDARD
-            .decode(b64.trim())
+            .decode(&compact_b64)
             .map_err(|err| {
                 CloudConnectorError::Refused(format!(
                     "Connector returned invalid base64 attachment data: {err}"
@@ -1579,17 +1656,69 @@ fn parse_attachments(val: &Value) -> Vec<CloudAttachment> {
     };
     let mut out = Vec::new();
     for item in items {
-        let name = first_non_empty_str(item, &["name", "filename"])
+        let name = first_non_empty_str(item, &["name", "filename", "fileName", "title"])
             .unwrap_or_else(|| "attachment".to_string());
-        let mime_type = first_non_empty_str(item, &["mimeType", "mime_type", "contentType"])
-            .unwrap_or_else(|| "application/octet-stream".to_string());
-        let source = first_non_empty_str(item, &["source", "url"]).filter(|src| {
-            if src.starts_with("http://") || src.starts_with("https://") {
+        let raw_mime = first_non_empty_str(
+            item,
+            &["mimeType", "mime_type", "contentType", "content_type"],
+        );
+        let raw_source = first_non_empty_str(
+            item,
+            &[
+                "source",
+                "url",
+                "downloadUrl",
+                "download_url",
+                "imageUrl",
+                "image_url",
+                "src",
+                "dataUrl",
+                "data_url",
+                "uri",
+                "fileId",
+                "file_id",
+                "attachmentId",
+                "attachment_id",
+                "key",
+                "id",
+            ],
+        )
+        .or_else(|| {
+            first_non_empty_str(item, &["dataBase64", "data_base64", "base64"]).map(|b64| {
+                if b64.starts_with("data:") {
+                    b64
+                } else {
+                    let mime = raw_mime
+                        .as_deref()
+                        .filter(|m| m.starts_with("image/"))
+                        .or_else(|| super::infer_image_mime_from_path_or_label(&name))
+                        .unwrap_or("image/png");
+                    format!("data:{mime};base64,{b64}")
+                }
+            })
+        });
+        let source = raw_source.filter(|src| {
+            let lower = src.to_ascii_lowercase();
+            if lower.starts_with("http://") || lower.starts_with("https://") {
                 validate_public_https_url(src).is_ok()
+            } else if lower.starts_with("data:") {
+                lower.starts_with("data:image/") && lower.contains(";base64,")
             } else {
-                !src.starts_with("file://")
+                !lower.starts_with("file:")
             }
         });
+        let mime_type = raw_mime
+            .filter(|m| !m.eq_ignore_ascii_case("application/octet-stream"))
+            .or_else(|| {
+                source.as_deref().and_then(|s| {
+                    let rest = s.strip_prefix("data:")?;
+                    let meta = rest.split(';').next()?.trim();
+                    meta.starts_with("image/")
+                        .then(|| meta.to_ascii_lowercase())
+                })
+            })
+            .or_else(|| super::infer_image_mime_from_path_or_label(&name).map(ToString::to_string))
+            .unwrap_or_else(|| "application/octet-stream".to_string());
         out.push(CloudAttachment {
             name,
             mime_type,
@@ -1760,4 +1889,20 @@ fn parse_pending_approval(item: &Value) -> Option<CloudPendingApproval> {
         options,
         external_url,
     })
+}
+
+fn encode_icon_data_uri(mime: Option<&str>, bytes: &[u8]) -> Option<String> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let normalized = mime?
+        .trim()
+        .split(';')
+        .next()
+        .map(str::trim)
+        .filter(|m| m.starts_with("image/"))?;
+    Some(format!(
+        "data:{normalized};base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    ))
 }

@@ -1,6 +1,6 @@
 [package]
 name = "vibex-db"
-version = "0.2.1"
+version = "0.2.2"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -19,3 +19,7 @@ vibex-core = { path = "../core" }
 [[bin]]
 name = "vibex-db-smoke"
 path = "src/bin/vibex-db-smoke.rs"
+test = false
+
+[lib]
+doctest = false

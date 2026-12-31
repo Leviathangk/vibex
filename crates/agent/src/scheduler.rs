@@ -772,6 +772,104 @@ impl<'a> ScheduledTaskRunner<'a> {
                 }
             }
             vibex_core::ScheduledTaskTarget::FreshWorkspaceSession => {
+                // If an active AutomationGraph is bound to this scheduled task,
+                // execute the full workflow graph instead of a single prompt.
+                let bound_graph = {
+                    let conn = self.manager.open_migrated()?;
+                    vibex_db::AutomationGraphRepository::find_active_by_scheduled_task_id(
+                        &conn, &task.id,
+                    )?
+                };
+                if let Some(graph) = bound_graph {
+                    let wf_res = crate::automation::AutomationGraphRunner::new(self.manager)
+                        .start_graph(vibex_core::AutomationRunStartRequest {
+                            graph_id: graph.id,
+                            trigger: vibex_core::AutomationRunTrigger::ScheduledTask,
+                            scheduled_task_id: Some(task.id.clone()),
+                            input: (!task.prompt.trim().is_empty()).then(|| task.prompt.clone()),
+                            retry_from_run_id: None,
+                            from_node_id: None,
+                            now_ms: Some(now_ms),
+                        })
+                        .await;
+                    let completed = match wf_res {
+                        Ok(wf_run) => match wf_run.status {
+                            vibex_core::AutomationRunStatus::Succeeded
+                            | vibex_core::AutomationRunStatus::Running
+                            | vibex_core::AutomationRunStatus::Queued => {
+                                let conn = self.manager.open_migrated()?;
+                                let updated = ScheduledTaskRepository::update_run(
+                                    &conn,
+                                    ScheduledTaskRunUpdateRequest {
+                                        id: run.id,
+                                        status: Some(ScheduledTaskRunStatus::Succeeded),
+                                        session_id: wf_run.session_id.clone(),
+                                        clear_session_id: false,
+                                        started_at_ms: None,
+                                        clear_started_at_ms: false,
+                                        ended_at_ms: Some(vibex_core::unix_timestamp_ms()),
+                                        clear_ended_at_ms: false,
+                                        attempt: None,
+                                        error_code: None,
+                                        clear_error_code: true,
+                                        error_message: None,
+                                        clear_error_message: true,
+                                        redacted_diagnostics: Some(Vec::new()),
+                                    },
+                                )?;
+                                let now = vibex_core::unix_timestamp_ms();
+                                let (next_run_at_ms, next_status, _) =
+                                    next_task_state_after_run(Some(&task), run.due_at_ms, now);
+                                ScheduledTaskRepository::mark_task_after_run(
+                                    &conn,
+                                    &task.id,
+                                    next_status,
+                                    next_run_at_ms,
+                                    now,
+                                )?;
+                                updated
+                            }
+                            vibex_core::AutomationRunStatus::WaitingForApproval => self
+                                .complete_run_with_error(
+                                    &task,
+                                    run,
+                                    ScheduledTaskRunStatus::Skipped,
+                                    vibex_core::unix_timestamp_ms(),
+                                    &VibexError::new(
+                                        ErrorCategory::Permission,
+                                        "scheduler/permission_required",
+                                        "scheduled workflow requires user approval",
+                                    ),
+                                )?,
+                            _ => self.complete_run_with_error(
+                                &task,
+                                run,
+                                ScheduledTaskRunStatus::Failed,
+                                vibex_core::unix_timestamp_ms(),
+                                &VibexError::new(
+                                    ErrorCategory::Provider,
+                                    wf_run
+                                        .error_code
+                                        .as_deref()
+                                        .unwrap_or("automation/run_failed"),
+                                    wf_run
+                                        .error_message
+                                        .as_deref()
+                                        .unwrap_or("scheduled workflow execution failed"),
+                                ),
+                            )?,
+                        },
+                        Err(err) => self.complete_run_with_error(
+                            &task,
+                            run,
+                            ScheduledTaskRunStatus::Failed,
+                            vibex_core::unix_timestamp_ms(),
+                            &err,
+                        )?,
+                    };
+                    return Ok(outcome_from_run(completed));
+                }
+
                 let mut scheduled_runtime = match self.resolve_task_fallback_runtime(&task) {
                     Ok(runtime) => runtime,
                     Err(err) => {
@@ -1242,7 +1340,9 @@ impl<'a> ScheduledTaskRunner<'a> {
             vibex_core::TimelineRedactionState::None,
         ) {
             Ok(item) => {
-                let _ = self.manager.publish_external_timeline_item(item);
+                if let Ok(published) = self.manager.publish_external_timeline_item(item) {
+                    self.manager.publish_turn_completed_notification(&published);
+                }
                 Some(RedactedDiagnostic {
                     key: "routineDeliveredTo".to_string(),
                     value: delivery_session_id.as_str().to_string(),
@@ -2956,6 +3056,8 @@ mod tests {
             delivery_session_id: Some(delivery_topic.id.clone()),
         };
 
+        let mut notifications = harness.subscribe_notifications();
+
         // 1. Substantive output is delivered to delivery_session_id without triggering a second turn.
         let task_substantive = insert_bot_routine_task(
             &conn,
@@ -2999,6 +3101,20 @@ mod tests {
         assert!(delivered_msgs[0].contains("Routine: CI Watch"));
         assert!(delivered_msgs[0].contains("Found 2 flaky tests in CI."));
 
+        // Only the delivered Home topic raises a completion notification — never the isolated RoutineRun.
+        let delivered_notif = notifications
+            .try_recv()
+            .expect("substantive routine delivery notifies bound delivery topic");
+        assert_eq!(delivered_notif.session_id, delivery_topic.id);
+        assert_eq!(
+            delivered_notif.kind,
+            vibex_core::AgentNotificationKind::TurnCompleted
+        );
+        assert!(matches!(
+            notifications.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+
         // 2. [[QUIET]] output is suppressed (no new message delivered).
         provider.set_reply("[[QUIET]]");
         let conn = harness.open_migrated().unwrap();
@@ -3018,6 +3134,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r2.succeeded, 1);
+        assert!(
+            matches!(
+                notifications.try_recv(),
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+            ),
+            "[[QUIET]] routine run must not emit any notification"
+        );
 
         // 3. vibex_bot_noop notice suppresses delivery even when assistant emits a closing note.
         provider.set_reply("Nothing to report.");
@@ -3039,6 +3162,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r3.succeeded, 1);
+        assert!(
+            matches!(
+                notifications.try_recv(),
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+            ),
+            "vibex_bot_noop routine run must not emit any notification"
+        );
 
         let page_after = harness
             .fetch_timeline(FetchTimelineRequest {
