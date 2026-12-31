@@ -1235,6 +1235,7 @@ pub struct BotSessionHost {
     pub on_open_needs_you: Action,
     pub chat: crate::screens::bot_chat::BotChatBannerHost,
     pub room: crate::screens::bot_room::BotRoomHost,
+    pub peer_direct: crate::screens::bot_chat::PeerDirectChatHost,
     pub activity: crate::screens::bot_activity::BotActivityHost,
     pub needs_you_inbox: crate::screens::needs_you_inbox::NeedsYouInboxHost,
 }
@@ -1404,6 +1405,7 @@ impl BotSessionHost {
                 on_delete_topic: noop_str_str,
             },
             room: crate::screens::bot_room::BotRoomHost::inert(),
+            peer_direct: crate::screens::bot_chat::PeerDirectChatHost::inert(),
             activity: crate::screens::bot_activity::BotActivityHost {
                 open: signal(false),
                 bot_id: signal(SharedString::from("")),
@@ -1520,6 +1522,7 @@ pub fn session(host: SessionHost) -> impl IntoElement {
     let sidebar_bots = host.bot.sidebar_bots;
     let sidebar_rooms = host.bot.sidebar_rooms;
     let bot_active_room = host.bot.room.active_room;
+    let bot_active_peer_direct = host.bot.peer_direct.active_peer;
     let error = host.connection_error;
     let on_retry = host.on_retry.clone();
     let on_switch_runtime = host.on_switch_runtime.clone();
@@ -1537,6 +1540,7 @@ pub fn session(host: SessionHost) -> impl IntoElement {
             || !sidebar_bots.with(Vec::is_empty)
             || !sidebar_rooms.with(Vec::is_empty)
             || bot_active_room.with(Option::is_some)
+            || bot_active_peer_direct.with(Option::is_some)
     });
     view().flex_1().bg(theme::block_page_adaptive()).child(
         when(
@@ -1546,6 +1550,7 @@ pub fn session(host: SessionHost) -> impl IntoElement {
                     && state != ConnectionState::Online
                     && timeline.with(Vec::is_empty)
                     && bot_active_room.with(Option::is_none)
+                    && bot_active_peer_direct.with(Option::is_none)
                     && (state == ConnectionState::Offline || !has_cached_shell.get())
             },
             move || {
@@ -1741,6 +1746,7 @@ fn surfaces(host: SessionHost) -> impl IntoElement {
     let usage_open = host.usage.open;
     let workflow_open = host.workflow.open;
     let bot_room_active = host.bot.room.active_room;
+    let bot_peer_direct_active = host.bot.peer_direct.active_peer;
     effect(move || {
         if creating.get()
             || forge_open.get()
@@ -1748,6 +1754,7 @@ fn surfaces(host: SessionHost) -> impl IntoElement {
             || usage_open.get()
             || workflow_open.get()
             || bot_room_active.with(Option::is_some)
+            || bot_peer_direct_active.with(Option::is_some)
         {
             pager.focus_conversation();
         }
@@ -1761,7 +1768,8 @@ fn surfaces(host: SessionHost) -> impl IntoElement {
     let usage_open_for_pager = host.usage.open;
     let workflow_open_for_pager = host.workflow.open;
     effect(move || {
-        let bot_active = !creating.get() && bot_banner.with(Option::is_some);
+        let bot_active = !creating.get()
+            && (bot_banner.with(Option::is_some) || bot_peer_direct_active.with(Option::is_some));
         let overlay_active = forge_open_for_pager.get()
             || management_open_for_pager.get()
             || usage_open_for_pager.get()
@@ -1848,6 +1856,7 @@ fn surfaces(host: SessionHost) -> impl IntoElement {
                 && !management_open.get_untracked()
                 && !usage_open.get_untracked()
                 && bot_room_active.with_untracked(Option::is_none)
+                && bot_peer_direct_active.with_untracked(Option::is_none)
             {
                 on_toggle_find();
             }
@@ -2323,16 +2332,22 @@ fn shell(
     let bot_room_active_sig = bot_room_host.active_room;
     let bot_room_open =
         computed(move || !creating.get() && bot_room_active_sig.with(Option::is_some));
+    let peer_direct_host = host.bot.peer_direct.clone();
+    let peer_direct_active_sig = peer_direct_host.active_peer;
+    let peer_direct_open =
+        computed(move || !creating.get() && peer_direct_active_sig.with(Option::is_some));
     let aux_page_open = computed(move || {
         repo_hub_open.get()
             || management_open.get()
             || usage_open.get()
             || workflow_open.get()
             || bot_room_open.get()
+            || peer_direct_open.get()
     });
     let on_open_sessions_from_room: Action = Rc::new(move || {
         pager.toggle_sessions();
     });
+    let on_open_sessions_from_peer = on_open_sessions_from_room.clone();
     let bot_needs_you_for_room = host.bot.needs_you_count;
     let on_open_needs_you_from_room = host.bot.on_open_needs_you.clone();
 
@@ -2431,6 +2446,22 @@ fn shell(
                     bot_needs_you_for_room,
                     on_open_sessions_from_room.clone(),
                     on_open_needs_you_from_room.clone(),
+                )
+            },
+        ))
+        .child(when(
+            move || {
+                !repo_hub_open.get()
+                    && !management_open.get()
+                    && !usage_open.get()
+                    && !workflow_open.get()
+                    && !bot_room_open.get()
+                    && peer_direct_open.get()
+            },
+            move || {
+                crate::screens::bot_chat::peer_direct_chat_page(
+                    peer_direct_host.clone(),
+                    on_open_sessions_from_peer.clone(),
                 )
             },
         ))
@@ -2788,60 +2819,73 @@ fn header(
                     dismiss_keyboard();
                     let mut entries = Vec::new();
                     if banner.topics_supported {
+                        let caps = crate::screens::bot_chat::mobile_bot_topic_menu_capabilities(
+                            banner.is_cloud_assistant,
+                            banner.active_topic_is_home,
+                            banner.active_topic_is_archived,
+                        );
                         let topics_bot_id = banner.bot_id.clone();
                         entries.push(MenuEntry::new(
                             icon!("layers"),
                             copy::text("Direct topics", "话题列表", "話題列表"),
                             move || overlays.bot_topics.set(Some(topics_bot_id.clone())),
                         ));
-                        let new_topic_bot_id = banner.bot_id.clone();
-                        let on_create_topic = host.bot.chat.on_create_topic.clone();
-                        entries.push(MenuEntry::new(
-                            icon!("plus"),
-                            copy::text("New topic", "新建旁聊", "新增旁聊"),
-                            move || on_create_topic(&new_topic_bot_id, None),
-                        ));
-                        if !banner.active_topic_is_home
-                            && let Some(session_id) = banner.active_session_id.clone()
-                        {
-                            let rename_bot_id = banner.bot_id.clone();
-                            let rename_session_id = session_id.clone();
-                            let current_title = banner.active_topic_title.clone();
+                        if caps.can_create_topic {
+                            let new_topic_bot_id = banner.bot_id.clone();
+                            let on_create_topic = host.bot.chat.on_create_topic.clone();
                             entries.push(MenuEntry::new(
-                                icon!("pencil"),
-                                copy::text("Rename topic", "重命名旁聊", "重新命名旁聊"),
-                                move || {
-                                    overlays.bot_topic_rename_draft.set(current_title.clone());
-                                    overlays.bot_topic_rename.set(Some((
-                                        rename_bot_id.clone(),
-                                        rename_session_id.clone(),
-                                    )));
-                                },
+                                icon!("plus"),
+                                copy::text("New topic", "新建旁聊", "新增旁聊"),
+                                move || on_create_topic(&new_topic_bot_id, None),
                             ));
-                            let archive_bot_id = banner.bot_id.clone();
-                            let archive_session_id = session_id.clone();
-                            let next_archived = !banner.active_topic_is_archived;
-                            let on_archive_topic = host.bot.chat.on_archive_topic.clone();
-                            entries.push(MenuEntry::new(
-                                if next_archived {
-                                    icon!("file-archive")
-                                } else {
-                                    icon!("rotate-ccw")
-                                },
-                                if next_archived {
-                                    copy::text("Archive topic", "归档旁聊", "封存旁聊")
-                                } else {
-                                    copy::text("Unarchive topic", "取消归档旁聊", "取消封存旁聊")
-                                },
-                                move || {
-                                    on_archive_topic(
-                                        &archive_bot_id,
-                                        &archive_session_id,
-                                        next_archived,
-                                    )
-                                },
-                            ));
-                            if banner.active_topic_is_archived {
+                        }
+                        if let Some(session_id) = banner.active_session_id.clone() {
+                            if caps.can_rename_topic {
+                                let rename_bot_id = banner.bot_id.clone();
+                                let rename_session_id = session_id.clone();
+                                let current_title = banner.active_topic_title.clone();
+                                entries.push(MenuEntry::new(
+                                    icon!("pencil"),
+                                    copy::text("Rename topic", "重命名旁聊", "重新命名旁聊"),
+                                    move || {
+                                        overlays.bot_topic_rename_draft.set(current_title.clone());
+                                        overlays.bot_topic_rename.set(Some((
+                                            rename_bot_id.clone(),
+                                            rename_session_id.clone(),
+                                        )));
+                                    },
+                                ));
+                            }
+                            if caps.can_archive_or_restore {
+                                let archive_bot_id = banner.bot_id.clone();
+                                let archive_session_id = session_id.clone();
+                                let next_archived = !banner.active_topic_is_archived;
+                                let on_archive_topic = host.bot.chat.on_archive_topic.clone();
+                                entries.push(MenuEntry::new(
+                                    if next_archived {
+                                        icon!("file-archive")
+                                    } else {
+                                        icon!("rotate-ccw")
+                                    },
+                                    if next_archived {
+                                        copy::text("Archive topic", "归档旁聊", "封存旁聊")
+                                    } else {
+                                        copy::text(
+                                            "Unarchive topic",
+                                            "取消归档旁聊",
+                                            "取消封存旁聊",
+                                        )
+                                    },
+                                    move || {
+                                        on_archive_topic(
+                                            &archive_bot_id,
+                                            &archive_session_id,
+                                            next_archived,
+                                        )
+                                    },
+                                ));
+                            }
+                            if caps.can_delete_topic {
                                 let delete_bot_id = banner.bot_id.clone();
                                 let delete_session_id = session_id;
                                 let delete_title = banner.active_topic_title.clone();
@@ -13656,6 +13700,7 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
     let session_sort = host.sidebar.session_sort;
     let filter_open = signal(false);
     let bot_filter_open = signal(false);
+    let bot_category = signal(crate::screens::bot_chat::BotSidebarCategory::All);
     let bot_filters = signal(crate::screens::bot_chat::BotSidebarFilters::default());
     let query = signal(String::new());
     let select_mode = signal(false);
@@ -14656,109 +14701,126 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                             trailing: row.expression_label.clone().into(),
                         };
 
-                        let menu = Menu::at(anchor_y)
-                            .side(MenuSide::Leading)
-                            .from_row(raised)
-                            .entry(MenuEntry::new(
-                                icon!("message-square"),
-                                copy::text("Open chat", "打开对话", "開啟對話"),
-                                move || on_select(&open_id),
-                            ))
-                            .entry(MenuEntry::new(
-                                icon!("pin"),
-                                if is_pinned {
-                                    copy::text("Unpin from top", "取消置顶", "取消置頂")
-                                } else {
-                                    copy::text("Pin to top", "收藏置顶", "收藏置頂")
-                                },
-                                move || on_toggle_pin(&pin_key),
-                            ))
-                            .entry(MenuEntry::new(
-                                icon!("folder"),
-                                copy::text("Move to group", "移动分组", "移動分組"),
-                                move || overlays.bot_assign_group.set(Some(group_bot_id.clone())),
-                            ))
-                            .entry(MenuEntry::new(
-                                icon!("hash"),
-                                if has_tag {
-                                    copy::text("Edit tag", "编辑标签", "編輯標籤")
-                                } else {
-                                    copy::text("Set tag", "设置标签", "設定標籤")
-                                },
-                                move || {
-                                    overlays.bot_tag_draft.set(current_tag.clone());
-                                    overlays.bot_tag_edit.set(Some(tag_bot_id.clone()));
-                                },
-                            ))
-                            .entry_if(row.topics_supported, move || {
-                                MenuEntry::new(
-                                    icon!("layers"),
-                                    copy::text("Direct topics", "话题列表", "話題列表"),
-                                    move || overlays.bot_topics.set(Some(topics_id.clone())),
-                                )
-                            })
-                            .entry_if(row.topics_supported, move || {
-                                MenuEntry::new(
-                                    icon!("plus"),
-                                    copy::text("New topic", "新建旁聊", "新增旁聊"),
-                                    move || on_create_topic(&new_topic_id, None),
-                                )
-                            })
-                            .entry(MenuEntry::new(
-                                icon!("activity"),
-                                copy::text("Bot details", "Bot 详情", "Bot 詳情"),
-                                move || {
-                                    pager.focus_conversation();
-                                    on_open_activity(&detail_id);
-                                },
-                            ))
-                            .entry(MenuEntry::new(
-                                icon!("pause"),
-                                if row.is_paused {
-                                    copy::text("Resume Bot", "恢复 Bot", "恢復 Bot")
-                                } else {
-                                    copy::text("Pause Bot", "暂停 Bot", "暫停 Bot")
-                                },
-                                move || on_toggle_pause(&pause_id, next_paused),
-                            ))
-                            .entry(MenuEntry::new(
-                                icon!("rotate-ccw"),
-                                copy::text("Start fresh", "新开对话", "新開對話"),
-                                move || {
-                                    pager.focus_conversation();
-                                    on_start_fresh(&fresh_id);
-                                },
-                            ))
-                            .entry_if(index > 0, move || {
-                                MenuEntry::new(
-                                    if vertical_mode {
-                                        icon!("chevron-up")
+                        let is_linked =
+                            row.bot_kind == crate::screens::bot_chat::BotSidebarBotKind::Linked;
+                        let is_cloud = row.bot_kind
+                            == crate::screens::bot_chat::BotSidebarBotKind::CloudAssistant;
+                        let menu = if is_linked {
+                            Menu::at(anchor_y)
+                                .side(MenuSide::Leading)
+                                .from_row(raised)
+                                .entry(MenuEntry::new(
+                                    icon!("message-square"),
+                                    copy::text("Open chat", "打开对话", "開啟對話"),
+                                    move || on_select(&open_id),
+                                ))
+                        } else {
+                            Menu::at(anchor_y)
+                                .side(MenuSide::Leading)
+                                .from_row(raised)
+                                .entry(MenuEntry::new(
+                                    icon!("message-square"),
+                                    copy::text("Open chat", "打开对话", "開啟對話"),
+                                    move || on_select(&open_id),
+                                ))
+                                .entry(MenuEntry::new(
+                                    icon!("pin"),
+                                    if is_pinned {
+                                        copy::text("Unpin from top", "取消置顶", "取消置頂")
                                     } else {
-                                        icon!("chevron-left")
+                                        copy::text("Pin to top", "收藏置顶", "收藏置頂")
                                     },
-                                    if vertical_mode {
-                                        copy::text("Move up", "上移", "上移")
+                                    move || on_toggle_pin(&pin_key),
+                                ))
+                                .entry(MenuEntry::new(
+                                    icon!("folder"),
+                                    copy::text("Move to group", "移动分组", "移動分組"),
+                                    move || {
+                                        overlays.bot_assign_group.set(Some(group_bot_id.clone()))
+                                    },
+                                ))
+                                .entry(MenuEntry::new(
+                                    icon!("hash"),
+                                    if has_tag {
+                                        copy::text("Edit tag", "编辑标签", "編輯標籤")
                                     } else {
-                                        copy::text("Move left", "向左移", "向左移")
+                                        copy::text("Set tag", "设置标签", "設定標籤")
                                     },
-                                    move || on_reorder_prev(&prev_id, -1),
-                                )
-                            })
-                            .entry_if(index + 1 < total, move || {
-                                MenuEntry::new(
-                                    if vertical_mode {
-                                        icon!("chevron-down")
+                                    move || {
+                                        overlays.bot_tag_draft.set(current_tag.clone());
+                                        overlays.bot_tag_edit.set(Some(tag_bot_id.clone()));
+                                    },
+                                ))
+                                .entry_if(row.topics_supported, move || {
+                                    MenuEntry::new(
+                                        icon!("layers"),
+                                        copy::text("Direct topics", "话题列表", "話題列表"),
+                                        move || overlays.bot_topics.set(Some(topics_id.clone())),
+                                    )
+                                })
+                                .entry_if(row.topics_supported && !is_cloud, move || {
+                                    MenuEntry::new(
+                                        icon!("plus"),
+                                        copy::text("New topic", "新建旁聊", "新增旁聊"),
+                                        move || on_create_topic(&new_topic_id, None),
+                                    )
+                                })
+                                .entry(MenuEntry::new(
+                                    icon!("activity"),
+                                    copy::text("Bot details", "Bot 详情", "Bot 詳情"),
+                                    move || {
+                                        pager.focus_conversation();
+                                        on_open_activity(&detail_id);
+                                    },
+                                ))
+                                .entry(MenuEntry::new(
+                                    icon!("pause"),
+                                    if row.is_paused {
+                                        copy::text("Resume Bot", "恢复 Bot", "恢復 Bot")
                                     } else {
-                                        icon!("chevron-right")
+                                        copy::text("Pause Bot", "暂停 Bot", "暫停 Bot")
                                     },
-                                    if vertical_mode {
-                                        copy::text("Move down", "下移", "下移")
-                                    } else {
-                                        copy::text("Move right", "向右移", "向右移")
+                                    move || on_toggle_pause(&pause_id, next_paused),
+                                ))
+                                .entry(MenuEntry::new(
+                                    icon!("rotate-ccw"),
+                                    copy::text("Start fresh", "新开对话", "新開對話"),
+                                    move || {
+                                        pager.focus_conversation();
+                                        on_start_fresh(&fresh_id);
                                     },
-                                    move || on_reorder_next(&next_id, 1),
-                                )
-                            });
+                                ))
+                                .entry_if(index > 0, move || {
+                                    MenuEntry::new(
+                                        if vertical_mode {
+                                            icon!("chevron-up")
+                                        } else {
+                                            icon!("chevron-left")
+                                        },
+                                        if vertical_mode {
+                                            copy::text("Move up", "上移", "上移")
+                                        } else {
+                                            copy::text("Move left", "向左移", "向左移")
+                                        },
+                                        move || on_reorder_prev(&prev_id, -1),
+                                    )
+                                })
+                                .entry_if(index + 1 < total, move || {
+                                    MenuEntry::new(
+                                        if vertical_mode {
+                                            icon!("chevron-down")
+                                        } else {
+                                            icon!("chevron-right")
+                                        },
+                                        if vertical_mode {
+                                            copy::text("Move down", "下移", "下移")
+                                        } else {
+                                            copy::text("Move right", "向右移", "向右移")
+                                        },
+                                        move || on_reorder_next(&next_id, 1),
+                                    )
+                                })
+                        };
                         overlays
                             .menu
                             .set(Some(menu.scoped(pager.sessions_scope_bounds())));
@@ -14770,10 +14832,32 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                 let on_create = create_topic_and_close.clone();
                 let on_archive = host.bot.chat.on_archive_topic.clone();
                 let on_delete = host.bot.chat.on_delete_topic.clone();
+                let sidebar_bots = host.bot.sidebar_bots;
+                let chat_banner = host.bot.chat.banner;
                 Rc::new(
                     move |topic: &crate::screens::bot_chat::BotDirectTopicView, anchor_y: f32| {
                         dismiss_keyboard();
                         let bot_id = topic.bot_id.clone();
+                        let is_cloud = sidebar_bots
+                            .with_untracked(|rows| {
+                                rows.iter().find(|r| r.bot_id == bot_id).map(|r| {
+                                    r.bot_kind
+                                        == crate::screens::bot_chat::BotSidebarBotKind::CloudAssistant
+                                })
+                            })
+                            .or_else(|| {
+                                chat_banner.with_untracked(|b| {
+                                    b.as_ref()
+                                        .filter(|v| v.bot_id == bot_id)
+                                        .map(|v| v.is_cloud_assistant)
+                                })
+                            })
+                            .unwrap_or(false);
+                        let caps = crate::screens::bot_chat::mobile_bot_topic_menu_capabilities(
+                            is_cloud,
+                            topic.is_home,
+                            topic.is_archived,
+                        );
                         let session_id = topic.session_id.clone();
                         let open_bot_id = bot_id.clone();
                         let open_session_id = session_id.clone();
@@ -14822,7 +14906,7 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                                 copy::text("Open topic", "打开话题", "開啟話題"),
                                 move || on_select(&open_bot_id, &open_session_id),
                             ))
-                            .entry_if(!topic.is_home, move || {
+                            .entry_if(caps.can_rename_topic, move || {
                                 MenuEntry::new(
                                     icon!("pencil"),
                                     copy::text("Rename topic", "重命名旁聊", "重新命名旁聊"),
@@ -14835,7 +14919,7 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                                     },
                                 )
                             })
-                            .entry_if(!topic.is_home, move || {
+                            .entry_if(caps.can_archive_or_restore, move || {
                                 MenuEntry::new(
                                     if next_archived {
                                         icon!("file-archive")
@@ -14860,7 +14944,7 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                                     },
                                 )
                             })
-                            .entry_if(!topic.is_home && topic.is_archived, move || {
+                            .entry_if(caps.can_delete_topic, move || {
                                 MenuEntry::new(
                                     icon!("trash-2"),
                                     copy::text("Delete topic", "删除旁聊", "刪除旁聊"),
@@ -14876,11 +14960,13 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                                 )
                                 .danger()
                             })
-                            .entry(MenuEntry::new(
-                                icon!("plus"),
-                                copy::text("New topic", "新建旁聊", "新增旁聊"),
-                                move || on_create(&new_topic_bot_id, None),
-                            ));
+                            .entry_if(caps.can_create_topic, move || {
+                                MenuEntry::new(
+                                    icon!("plus"),
+                                    copy::text("New topic", "新建旁聊", "新增旁聊"),
+                                    move || on_create(&new_topic_bot_id, None),
+                                )
+                            });
                         overlays
                             .menu
                             .set(Some(menu.scoped(pager.sessions_scope_bounds())));
@@ -15270,6 +15356,7 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                                             query,
                                             bot_expanded_ids,
                                             bot_set_topics_expanded,
+                                            bot_category,
                                             bot_filters,
                                             bot_filter_open,
                                             rows,

@@ -18,9 +18,10 @@ use nsh_base::{
 };
 use nsh_core::prelude::*;
 use vibex_ui::reply_cards::{
-    ReplyCard, ReplyCardKind, ReplyCardState, classify_state_token, extract_unit, is_no_token,
-    is_yes_token, lower_is_better_unit, parse_file_diff_counts, parse_numeric_value,
-    parse_reply_card, split_option_list,
+    ReplyCard, ReplyCardKind, ReplyCardState, ReplyCardSummaryLayout, classify_state_token,
+    extract_unit, is_no_token, is_yes_token, lower_is_better_unit, parse_file_diff_counts,
+    parse_inline_markdown, parse_numeric_value, parse_reply_card, should_stack_trailing_cell,
+    split_option_list,
 };
 
 use crate::{
@@ -35,6 +36,7 @@ use crate::{
 
 pub const REPLY_CARD_CUSTOM_NODE: &str = "vibex-reply-card";
 const MAX_STORED_CARDS: usize = 256;
+const MAX_INLINE_TRAILING_COLS: usize = 18;
 
 /// Callback invoked when an interactive reply card submits a user reply.
 pub type ReplyCardSendAction = Rc<dyn Fn(&str)>;
@@ -449,6 +451,86 @@ fn render_wait_rows(count: usize) -> AnyElement {
     col.into_element()
 }
 
+fn open_mobile_inline_link(url: &str, actions: &MobileReplyCardActions) {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    match markdown::classify_markdown_link(trimmed, None) {
+        markdown::MarkdownLinkTarget::External(_) => {
+            crate::motion::tick();
+            markdown::open_external_link_if_allowed(trimmed);
+        }
+        markdown::MarkdownLinkTarget::LocalPath { .. } => {
+            actions.open_file(trimmed);
+        }
+        _ => {}
+    }
+}
+
+fn md(raw: &str, actions: &MobileReplyCardActions) -> Text {
+    render_inline_markdown(raw, actions, true)
+}
+
+fn md_passive(raw: &str, actions: &MobileReplyCardActions) -> Text {
+    render_inline_markdown(raw, actions, false)
+}
+
+fn render_inline_markdown(
+    raw: &str,
+    actions: &MobileReplyCardActions,
+    interactive_links: bool,
+) -> Text {
+    let parsed = parse_inline_markdown(raw);
+    if parsed.is_plain() {
+        return text(parsed.text);
+    }
+    let (code_fg, code_bg) = theme::inline_code_tint_adaptive();
+    let spans: Vec<AnyElement> = parsed
+        .segments()
+        .into_iter()
+        .map(|seg| {
+            let mut span = text(seg.text.to_string());
+            if seg.flags.bold {
+                span = span.font_weight(FontWeight::SEMIBOLD);
+            }
+            if seg.flags.italic {
+                span = span.italic();
+            }
+            if seg.flags.strikethrough {
+                span = span.line_through();
+            }
+            if seg.flags.code {
+                span = span
+                    .font_family(theme::TERMINAL_FONT_FAMILY)
+                    .bg(code_bg)
+                    .rounded(px(4.0))
+                    .px(px(4.0))
+                    .py(px(0.5));
+                if !seg.flags.link {
+                    span = span.text_color(code_fg);
+                }
+            }
+            if seg.flags.link {
+                span = span
+                    .text_color(theme::accent_blue)
+                    .underline()
+                    .text_decoration_color(move || theme::accent_blue().opacity(0.65))
+                    .text_decoration_thickness(px(1.0));
+                if interactive_links && let Some(url) = seg.link_url {
+                    let url_owned = url.to_string();
+                    let actions_open = actions.clone();
+                    span = span.role(AccessibilityRole::Link).on_press(move || {
+                        open_mobile_inline_link(&url_owned, &actions_open);
+                    });
+                }
+            }
+            span.into_element()
+        })
+        .collect();
+    text("").children(spans)
+}
+
 fn render_reply_card_frame(
     card: &ReplyCard,
     card_key: &str,
@@ -471,7 +553,7 @@ fn render_reply_card_frame(
             .gap(px(4.0));
         if let Some(title) = card.title() {
             box_v = box_v.child(
-                text(title.to_string())
+                md(title, actions)
                     .w_full()
                     .min_w(px(0.0))
                     .whitespace_normal()
@@ -482,7 +564,7 @@ fn render_reply_card_frame(
         }
         for line in &card.fallback_text {
             box_v = box_v.child(
-                text(line.clone())
+                md(line, actions)
                     .w_full()
                     .min_w(px(0.0))
                     .whitespace_normal()
@@ -515,14 +597,14 @@ fn render_reply_card_frame(
             );
         if let Some(title) = card.title() {
             left = left.child(
-                text(title.to_string())
+                md_passive(title, actions)
                     .text_size(px(theme::font_micro()))
                     .text_color(theme::text_muted)
                     .truncate(),
             );
         }
         left = left.child(
-            text(answer.to_string())
+            md_passive(answer, actions)
                 .flex_1()
                 .min_w(px(0.0))
                 .text_size(px(theme::font_caption()))
@@ -599,6 +681,9 @@ fn render_reply_card_frame(
         if let Some(aside_text) = aside {
             right = right.child(
                 text(aside_text)
+                    .min_w(px(0.0))
+                    .max_w(px(140.0))
+                    .truncate()
                     .text_size(px(theme::font_hint()))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme::text_muted),
@@ -689,7 +774,7 @@ fn render_reply_card_frame(
             .gap(px(10.0));
         if let Some(title_text) = title {
             header = header.child(
-                text(title_text)
+                md(&title_text, actions)
                     .flex_1()
                     .min_w(px(0.0))
                     .whitespace_normal()
@@ -706,26 +791,24 @@ fn render_reply_card_frame(
     }
 
     let body = if can_toggle_table && memory.show_table {
-        render_data_table(card)
+        render_data_table(card, actions)
     } else {
         match card.kind {
-            ReplyCardKind::Matrix | ReplyCardKind::Table => render_data_table(card),
-            ReplyCardKind::Kpi => render_stats_card(card),
-            ReplyCardKind::Chart => render_chart_card(card),
-            ReplyCardKind::Quota => render_usage_card(card),
-            ReplyCardKind::Status => render_state_list_card(card),
-            ReplyCardKind::Summary => {
-                if card.summary_uses_points_layout() {
-                    render_points_card(card)
-                } else {
-                    render_facts_card(card)
-                }
-            }
-            ReplyCardKind::Refs => render_links_card(card),
+            ReplyCardKind::Matrix | ReplyCardKind::Table => render_data_table(card, actions),
+            ReplyCardKind::Kpi => render_stats_card(card, actions),
+            ReplyCardKind::Chart => render_chart_card(card, actions),
+            ReplyCardKind::Quota => render_usage_card(card, actions),
+            ReplyCardKind::Status => render_state_list_card(card, actions),
+            ReplyCardKind::Summary => match card.summary_layout() {
+                ReplyCardSummaryLayout::Facts => render_facts_card(card, actions),
+                ReplyCardSummaryLayout::Points => render_points_card(card, actions),
+                ReplyCardSummaryLayout::Table => render_data_table(card, actions),
+            },
+            ReplyCardKind::Refs => render_links_card(card, actions),
             ReplyCardKind::Changeset => render_files_card(card, actions),
-            ReplyCardKind::Milestones => render_timeline_card(card),
-            ReplyCardKind::Snippet | ReplyCardKind::Widget => render_code_card(card),
-            ReplyCardKind::Checklist => render_todo_card(card, card_key, memory, store),
+            ReplyCardKind::Milestones => render_timeline_card(card, actions),
+            ReplyCardKind::Snippet | ReplyCardKind::Widget => render_code_card(card, actions),
+            ReplyCardKind::Checklist => render_todo_card(card, card_key, memory, store, actions),
             ReplyCardKind::Compose => render_draft_card(card, card_key, memory, store, actions),
             ReplyCardKind::Pick => render_choice_card(card, card_key, memory, store, actions),
             ReplyCardKind::Survey => render_ask_card(card, card_key, memory, store, actions),
@@ -738,7 +821,7 @@ fn render_reply_card_frame(
         && let Some(caption) = card.caption()
     {
         container = container.child(
-            text(caption.to_string())
+            md(caption, actions)
                 .w_full()
                 .min_w(px(0.0))
                 .whitespace_normal()
@@ -751,21 +834,23 @@ fn render_reply_card_frame(
     container.into_element()
 }
 
-fn render_state_list_card(card: &ReplyCard) -> AnyElement {
+fn render_state_list_card(card: &ReplyCard, actions: &MobileReplyCardActions) -> AnyElement {
     if card.rows.is_empty() {
         return render_wait_rows(3);
     }
     let mut list = view().w_full().min_w(px(0.0));
     let total = card.rows.len();
     for (idx, row) in card.rows.iter().enumerate() {
-        let name = row.first().cloned().unwrap_or_default();
+        let name = row.first().map(String::as_str).unwrap_or("");
         let state_raw = row.get(1).map(String::as_str).unwrap_or("");
-        let detail = row.get(2).cloned().unwrap_or_default();
+        let detail = row.get(2).map(String::as_str).unwrap_or("");
         let state = classify_state_token(state_raw);
         let is_last = idx + 1 == total;
+        let stack_badge = should_stack_trailing_cell(state_raw, MAX_INLINE_TRAILING_COLS);
+        let color = state_color(state);
 
         let mut text_col = view().flex_1().min_w(px(0.0)).gap(px(2.0)).child(
-            text(name)
+            md(name, actions)
                 .w_full()
                 .min_w(px(0.0))
                 .whitespace_normal()
@@ -774,9 +859,29 @@ fn render_state_list_card(card: &ReplyCard) -> AnyElement {
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme::foreground),
         );
+        if !state_raw.is_empty() && stack_badge {
+            text_col = text_col.child(
+                view()
+                    .self_start()
+                    .max_w(relative(1.0))
+                    .min_w(px(0.0))
+                    .rounded(px(6.0))
+                    .px(px(7.0))
+                    .py(px(2.0))
+                    .bg(color.opacity(0.12))
+                    .child(
+                        md(state_raw, actions)
+                            .min_w(px(0.0))
+                            .whitespace_normal()
+                            .text_size(px(theme::font_hint()))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(color),
+                    ),
+            );
+        }
         if !detail.is_empty() {
             text_col = text_col.child(
-                text(detail)
+                md(detail, actions)
                     .w_full()
                     .min_w(px(0.0))
                     .whitespace_normal()
@@ -807,17 +912,20 @@ fn render_state_list_card(card: &ReplyCard) -> AnyElement {
         if !is_last {
             row_view = row_view.border_b_1().border_color(theme::hairline);
         }
-        if !state_raw.is_empty() {
-            let color = state_color(state);
+        if !state_raw.is_empty() && !stack_badge {
             row_view = row_view.child(
                 view()
-                    .flex_shrink_0()
+                    .min_w(px(0.0))
+                    .flex_shrink_1()
+                    .max_w(relative(0.38))
                     .rounded(px(6.0))
                     .px(px(7.0))
                     .py(px(2.0))
                     .bg(color.opacity(0.12))
                     .child(
-                        text(state_raw.to_string())
+                        md(state_raw, actions)
+                            .min_w(px(0.0))
+                            .whitespace_normal()
                             .text_size(px(theme::font_hint()))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(color),
@@ -829,7 +937,7 @@ fn render_state_list_card(card: &ReplyCard) -> AnyElement {
     list.into_element()
 }
 
-fn render_stats_card(card: &ReplyCard) -> AnyElement {
+fn render_stats_card(card: &ReplyCard, actions: &MobileReplyCardActions) -> AnyElement {
     if card.rows.is_empty() {
         return render_wait_rows(2);
     }
@@ -840,10 +948,10 @@ fn render_stats_card(card: &ReplyCard) -> AnyElement {
         .flex_wrap()
         .gap(px(8.0));
     for row in &card.rows {
-        let name = row.first().cloned().unwrap_or_default();
-        let value = row.get(1).cloned().unwrap_or_default();
-        let change = row.get(2).cloned().unwrap_or_default();
-        let delta_color = classify_delta_color(&change);
+        let name = row.first().map(String::as_str).unwrap_or("");
+        let value = row.get(1).map(String::as_str).unwrap_or("");
+        let change = row.get(2).map(String::as_str).unwrap_or("");
+        let delta_color = classify_delta_color(change);
 
         let mut tile = view()
             .flex_grow(1.0)
@@ -857,7 +965,7 @@ fn render_stats_card(card: &ReplyCard) -> AnyElement {
             .py(px(10.0))
             .gap(px(4.0))
             .child(
-                text(name)
+                md(name, actions)
                     .w_full()
                     .min_w(px(0.0))
                     .whitespace_normal()
@@ -865,7 +973,7 @@ fn render_stats_card(card: &ReplyCard) -> AnyElement {
                     .text_color(theme::text_muted),
             )
             .child(
-                text(value)
+                md(value, actions)
                     .w_full()
                     .min_w(px(0.0))
                     .whitespace_normal()
@@ -876,7 +984,7 @@ fn render_stats_card(card: &ReplyCard) -> AnyElement {
             );
         if !change.is_empty() {
             tile = tile.child(
-                text(change)
+                md(change, actions)
                     .w_full()
                     .min_w(px(0.0))
                     .whitespace_normal()
@@ -901,7 +1009,7 @@ fn classify_delta_color(change: &str) -> Hsla {
     }
 }
 
-fn render_data_table(card: &ReplyCard) -> AnyElement {
+fn render_data_table(card: &ReplyCard, actions: &MobileReplyCardActions) -> AnyElement {
     let headers = card.headers.as_deref().unwrap_or(&[]);
     let col_count = headers
         .len()
@@ -959,7 +1067,7 @@ fn render_data_table(card: &ReplyCard) -> AnyElement {
                 .items_center()
                 .gap(px(5.0))
                 .child(
-                    text(label.clone())
+                    md(label, actions)
                         .whitespace_normal()
                         .text_size(px(theme::font_micro()))
                         .font_weight(FontWeight::SEMIBOLD)
@@ -1028,7 +1136,7 @@ fn render_data_table(card: &ReplyCard) -> AnyElement {
                     .text_color(theme::text_muted)
                     .into_element()
             } else {
-                text(val.to_string())
+                md(val, actions)
                     .w_full()
                     .min_w(px(0.0))
                     .whitespace_normal()
@@ -1060,7 +1168,7 @@ fn render_data_table(card: &ReplyCard) -> AnyElement {
     }
 }
 
-fn render_chart_card(card: &ReplyCard) -> AnyElement {
+fn render_chart_card(card: &ReplyCard, actions: &MobileReplyCardActions) -> AnyElement {
     if card.rows.is_empty() {
         return render_wait_rows(4);
     }
@@ -1078,10 +1186,10 @@ fn render_chart_card(card: &ReplyCard) -> AnyElement {
     let palette = theme::chart_palette();
 
     if kind == "donut" || kind == "pie" {
-        return render_share_chart(card, &unit, palette);
+        return render_share_chart(card, &unit, palette, actions);
     }
     if kind == "column" {
-        return render_column_chart(card, &unit, palette);
+        return render_column_chart(card, &unit, palette, actions);
     }
 
     let headers = card.headers.as_deref().unwrap_or(&[]);
@@ -1143,7 +1251,7 @@ fn render_chart_card(card: &ReplyCard) -> AnyElement {
                     .gap(px(5.0))
                     .child(view().w(px(8.0)).h(px(8.0)).rounded(px(2.0)).bg(color))
                     .child(
-                        text(label)
+                        md(&label, actions)
                             .text_size(px(theme::font_hint()))
                             .text_color(theme::text_muted),
                     ),
@@ -1194,7 +1302,7 @@ fn render_chart_card(card: &ReplyCard) -> AnyElement {
                             .justify_between()
                             .gap(px(8.0))
                             .child(
-                                text(label)
+                                md(&label, actions)
                                     .flex_1()
                                     .min_w(px(0.0))
                                     .whitespace_normal()
@@ -1246,7 +1354,7 @@ fn render_chart_card(card: &ReplyCard) -> AnyElement {
                                 .justify_between()
                                 .gap(px(8.0))
                                 .child(
-                                    text(row_label)
+                                    md(&row_label, actions)
                                         .flex_1()
                                         .min_w(px(0.0))
                                         .whitespace_normal()
@@ -1283,7 +1391,12 @@ fn render_chart_card(card: &ReplyCard) -> AnyElement {
     root.into_element()
 }
 
-fn render_column_chart(card: &ReplyCard, unit: &str, palette: [Hsla; 5]) -> AnyElement {
+fn render_column_chart(
+    card: &ReplyCard,
+    unit: &str,
+    palette: [Hsla; 5],
+    actions: &MobileReplyCardActions,
+) -> AnyElement {
     let max_val = card
         .rows
         .iter()
@@ -1299,7 +1412,7 @@ fn render_column_chart(card: &ReplyCard, unit: &str, palette: [Hsla; 5]) -> AnyE
         .gap(px(8.0))
         .pt(px(8.0));
     for (idx, row) in card.rows.iter().enumerate() {
-        let label = row.first().cloned().unwrap_or_default();
+        let label = row.first().map(String::as_str).unwrap_or("");
         let raw_val = row.get(1).map(String::as_str).unwrap_or("");
         let num = parse_numeric_value(raw_val).unwrap_or(0.0);
         let h_px = ((num.abs() / max_val) as f32 * 96.0).clamp(6.0, 96.0);
@@ -1329,7 +1442,7 @@ fn render_column_chart(card: &ReplyCard, unit: &str, palette: [Hsla; 5]) -> AnyE
                         .bg(palette[idx % palette.len()]),
                 )
                 .child(
-                    text(label)
+                    md_passive(label, actions)
                         .text_size(px(11.0))
                         .text_color(theme::text_muted)
                         .truncate(),
@@ -1345,7 +1458,12 @@ fn render_column_chart(card: &ReplyCard, unit: &str, palette: [Hsla; 5]) -> AnyE
     }
 }
 
-fn render_share_chart(card: &ReplyCard, unit: &str, palette: [Hsla; 5]) -> AnyElement {
+fn render_share_chart(
+    card: &ReplyCard,
+    unit: &str,
+    palette: [Hsla; 5],
+    actions: &MobileReplyCardActions,
+) -> AnyElement {
     let items: Vec<(String, f64, String)> = card
         .rows
         .iter()
@@ -1393,7 +1511,7 @@ fn render_share_chart(card: &ReplyCard, unit: &str, palette: [Hsla; 5]) -> AnyEl
                 .gap(px(5.0))
                 .child(view().w(px(8.0)).h(px(8.0)).rounded_full().bg(color))
                 .child(
-                    text(label.clone())
+                    md(label, actions)
                         .text_size(px(theme::font_hint()))
                         .text_color(theme::text_secondary),
                 )
@@ -1427,16 +1545,16 @@ fn format_number_with_unit(val: f64, unit: &str) -> String {
     }
 }
 
-fn render_usage_card(card: &ReplyCard) -> AnyElement {
+fn render_usage_card(card: &ReplyCard, actions: &MobileReplyCardActions) -> AnyElement {
     if card.rows.is_empty() {
         return render_wait_rows(3);
     }
     let mut col = view().w_full().min_w(px(0.0)).gap(px(10.0));
     for row in &card.rows {
-        let what = row.first().cloned().unwrap_or_default();
+        let what = row.first().map(String::as_str).unwrap_or("");
         let used_raw = row.get(1).map(String::as_str).unwrap_or("");
         let limit_raw = row.get(2).map(String::as_str).unwrap_or("");
-        let note = row.get(3).cloned().unwrap_or_default();
+        let note = row.get(3).map(String::as_str).unwrap_or("");
 
         let used = parse_numeric_value(used_raw).unwrap_or(0.0).max(0.0);
         let limit = parse_numeric_value(limit_raw).unwrap_or(100.0).max(1e-6);
@@ -1460,7 +1578,7 @@ fn render_usage_card(card: &ReplyCard) -> AnyElement {
                     .justify_between()
                     .gap(px(8.0))
                     .child(
-                        text(what)
+                        md(what, actions)
                             .flex_1()
                             .min_w(px(0.0))
                             .whitespace_normal()
@@ -1470,7 +1588,11 @@ fn render_usage_card(card: &ReplyCard) -> AnyElement {
                     )
                     .child(
                         text(format!("{used_raw} / {limit_raw} ({pct}%)"))
-                            .flex_shrink_0()
+                            .min_w(px(0.0))
+                            .flex_shrink_1()
+                            .max_w(relative(0.48))
+                            .truncate()
+                            .text_right()
                             .text_size(px(theme::font_hint()))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(fill_color),
@@ -1494,7 +1616,7 @@ fn render_usage_card(card: &ReplyCard) -> AnyElement {
             );
         if !note.is_empty() {
             item = item.child(
-                text(note)
+                md(note, actions)
                     .w_full()
                     .min_w(px(0.0))
                     .whitespace_normal()
@@ -1507,18 +1629,26 @@ fn render_usage_card(card: &ReplyCard) -> AnyElement {
     col.into_element()
 }
 
-fn render_points_card(card: &ReplyCard) -> AnyElement {
+fn render_points_card(card: &ReplyCard, actions: &MobileReplyCardActions) -> AnyElement {
     if card.rows.is_empty() {
         return render_wait_rows(3);
     }
     let mut col = view().w_full().min_w(px(0.0));
     let total = card.rows.len();
     for (idx, row) in card.rows.iter().enumerate() {
-        let point = row.first().cloned().unwrap_or_default();
-        let why = row.get(1).cloned().unwrap_or_default();
-        let figure = row.get(2).cloned().unwrap_or_default();
-        let mut left = view().flex_1().min_w(px(0.0)).gap(px(2.0)).child(
-            text(point)
+        let point = row.first().map(String::as_str).unwrap_or("");
+        let why = row.get(1).map(String::as_str).unwrap_or("");
+        let figure = row.get(2).map(String::as_str).unwrap_or("");
+        let stack_figure = should_stack_trailing_cell(figure, MAX_INLINE_TRAILING_COLS);
+
+        let mut primary = view().min_w(px(0.0)).gap(px(2.0));
+        if stack_figure {
+            primary = primary.w_full();
+        } else {
+            primary = primary.flex_1();
+        }
+        primary = primary.child(
+            md(point, actions)
                 .w_full()
                 .min_w(px(0.0))
                 .whitespace_normal()
@@ -1527,8 +1657,8 @@ fn render_points_card(card: &ReplyCard) -> AnyElement {
                 .text_color(theme::foreground),
         );
         if !why.is_empty() {
-            left = left.child(
-                text(why)
+            primary = primary.child(
+                md(why, actions)
                     .w_full()
                     .min_w(px(0.0))
                     .whitespace_normal()
@@ -1537,41 +1667,76 @@ fn render_points_card(card: &ReplyCard) -> AnyElement {
                     .text_color(theme::text_muted),
             );
         }
-        let mut row_v = view()
-            .w_full()
-            .min_w(px(0.0))
-            .py(px(8.0))
-            .flex_row()
-            .items_start()
-            .justify_between()
-            .gap(px(10.0))
-            .child(left);
+
+        let mut row_v = if stack_figure {
+            let accent = theme::accent_blue();
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .py(px(8.0))
+                .gap(px(4.0))
+                .child(primary)
+                .child(
+                    view()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .mt(px(2.0))
+                        .pl(px(9.0))
+                        .border_l(px(2.0))
+                        .border_l_color(accent.opacity(0.55))
+                        .child(
+                            md(figure, actions)
+                                .w_full()
+                                .min_w(px(0.0))
+                                .whitespace_normal()
+                                .text_size(px(theme::font_micro()))
+                                .line_height(theme::line_height_for(theme::font_micro()))
+                                .text_color(theme::foreground),
+                        ),
+                )
+        } else {
+            let mut row = view()
+                .w_full()
+                .min_w(px(0.0))
+                .py(px(8.0))
+                .flex_row()
+                .items_start()
+                .justify_between()
+                .gap(px(10.0))
+                .child(primary);
+            if !figure.is_empty() {
+                row = row.child(
+                    md(figure, actions)
+                        .min_w(px(0.0))
+                        .flex_shrink_1()
+                        .max_w(relative(0.40))
+                        .whitespace_normal()
+                        .text_right()
+                        .text_size(px(theme::font_caption()))
+                        .line_height(theme::line_height_for(theme::font_caption()))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::accent_blue),
+                );
+            }
+            row
+        };
         if idx + 1 < total {
             row_v = row_v.border_b_1().border_color(theme::hairline);
-        }
-        if !figure.is_empty() {
-            row_v = row_v.child(
-                text(figure)
-                    .flex_shrink_0()
-                    .text_size(px(theme::font_caption()))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme::accent_blue),
-            );
         }
         col = col.child(row_v);
     }
     col.into_element()
 }
 
-fn render_facts_card(card: &ReplyCard) -> AnyElement {
+fn render_facts_card(card: &ReplyCard, actions: &MobileReplyCardActions) -> AnyElement {
     if card.rows.is_empty() {
         return render_wait_rows(3);
     }
     let mut col = view().w_full().min_w(px(0.0));
     let total = card.rows.len();
     for (idx, row) in card.rows.iter().enumerate() {
-        let name = row.first().cloned().unwrap_or_default();
-        let value = row.get(1).cloned().unwrap_or_default();
+        let name = row.first().map(String::as_str).unwrap_or("");
+        let value = row.get(1).map(String::as_str).unwrap_or("");
         let mut row_v = view()
             .w_full()
             .min_w(px(0.0))
@@ -1581,15 +1746,17 @@ fn render_facts_card(card: &ReplyCard) -> AnyElement {
             .justify_between()
             .gap(px(10.0))
             .child(
-                text(name)
+                md(name, actions)
                     .w(px(104.0))
+                    .max_w(relative(0.40))
+                    .min_w(px(0.0))
                     .flex_shrink_0()
                     .whitespace_normal()
                     .text_size(px(theme::font_micro()))
                     .text_color(theme::text_muted),
             )
             .child(
-                text(value)
+                md(value, actions)
                     .flex_1()
                     .min_w(px(0.0))
                     .whitespace_normal()
@@ -1605,19 +1772,26 @@ fn render_facts_card(card: &ReplyCard) -> AnyElement {
     col.into_element()
 }
 
-fn render_links_card(card: &ReplyCard) -> AnyElement {
+fn render_links_card(card: &ReplyCard, actions: &MobileReplyCardActions) -> AnyElement {
     if card.rows.is_empty() {
         return render_wait_rows(2);
     }
     let mut col = view().w_full().min_w(px(0.0)).gap(px(4.0));
     for row in &card.rows {
-        let name = row.first().cloned().unwrap_or_default();
+        let name = row.first().map(String::as_str).unwrap_or("");
         let url = row.get(1).cloned().unwrap_or_default();
-        let state_raw = row.get(2).cloned().unwrap_or_default();
-        let note = row.get(3).cloned().unwrap_or_default();
+        let state_raw = row.get(2).map(String::as_str).unwrap_or("");
+        let note = row.get(3).map(String::as_str).unwrap_or("");
+        let stack_state = should_stack_trailing_cell(state_raw, MAX_INLINE_TRAILING_COLS);
+        let state_badge_color = state_color(classify_state_token(state_raw));
 
+        let title_el = if name.is_empty() {
+            text(url.clone())
+        } else {
+            md_passive(name, actions)
+        };
         let mut mid = view().flex_1().min_w(px(0.0)).gap(px(2.0)).child(
-            text(if name.is_empty() { url.clone() } else { name })
+            title_el
                 .w_full()
                 .min_w(px(0.0))
                 .whitespace_normal()
@@ -1625,9 +1799,29 @@ fn render_links_card(card: &ReplyCard) -> AnyElement {
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme::accent_blue),
         );
+        if !state_raw.is_empty() && stack_state {
+            mid = mid.child(
+                view()
+                    .self_start()
+                    .max_w(relative(1.0))
+                    .min_w(px(0.0))
+                    .rounded(px(5.0))
+                    .px(px(6.5))
+                    .py(px(2.0))
+                    .bg(state_badge_color.opacity(0.12))
+                    .child(
+                        md_passive(state_raw, actions)
+                            .min_w(px(0.0))
+                            .whitespace_normal()
+                            .text_size(px(theme::font_hint()))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(state_badge_color),
+                    ),
+            );
+        }
         if !note.is_empty() {
             mid = mid.child(
-                text(note)
+                md_passive(note, actions)
                     .w_full()
                     .min_w(px(0.0))
                     .whitespace_normal()
@@ -1646,11 +1840,10 @@ fn render_links_card(card: &ReplyCard) -> AnyElement {
         }
 
         let target_url = url.clone();
+        let actions_open = actions.clone();
         let mut row_btn = button()
             .on_press(move || {
-                if !target_url.trim().is_empty() {
-                    markdown::open_external_link_if_allowed(&target_url);
-                }
+                open_mobile_inline_link(&target_url, &actions_open);
             })
             .w_full()
             .min_w(px(0.0))
@@ -1679,21 +1872,23 @@ fn render_links_card(card: &ReplyCard) -> AnyElement {
                     )
                     .child(mid),
             );
-        if !state_raw.is_empty() {
-            let state = classify_state_token(&state_raw);
-            let color = state_color(state);
+        if !state_raw.is_empty() && !stack_state {
             row_btn = row_btn.child(
                 view()
-                    .flex_shrink_0()
+                    .min_w(px(0.0))
+                    .flex_shrink_1()
+                    .max_w(relative(0.36))
                     .rounded(px(5.0))
                     .px(px(6.5))
                     .py(px(2.0))
-                    .bg(color.opacity(0.12))
+                    .bg(state_badge_color.opacity(0.12))
                     .child(
-                        text(state_raw)
+                        md_passive(state_raw, actions)
+                            .min_w(px(0.0))
+                            .whitespace_normal()
                             .text_size(px(theme::font_hint()))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(color),
+                            .text_color(state_badge_color),
                     ),
             );
         }
@@ -1710,7 +1905,7 @@ fn render_files_card(card: &ReplyCard, actions: &MobileReplyCardActions) -> AnyE
     for row in &card.rows {
         let path = row.first().cloned().unwrap_or_default();
         let diff_raw = row.get(1).map(String::as_str).unwrap_or("");
-        let note = row.get(2).cloned().unwrap_or_default();
+        let note = row.get(2).map(String::as_str).unwrap_or("");
         let (added, removed) = parse_file_diff_counts(diff_raw);
         let file_icon_kind = inline_token::resolve_file_icon_kind(Some(&path), None);
         let icon_src = file_icon_kind
@@ -1731,7 +1926,7 @@ fn render_files_card(card: &ReplyCard, actions: &MobileReplyCardActions) -> AnyE
         );
         if !note.is_empty() {
             mid = mid.child(
-                text(note)
+                md_passive(note, actions)
                     .w_full()
                     .min_w(px(0.0))
                     .whitespace_normal()
@@ -1800,7 +1995,7 @@ fn render_files_card(card: &ReplyCard, actions: &MobileReplyCardActions) -> AnyE
     col.into_element()
 }
 
-fn render_timeline_card(card: &ReplyCard) -> AnyElement {
+fn render_timeline_card(card: &ReplyCard, actions: &MobileReplyCardActions) -> AnyElement {
     if card.rows.is_empty() {
         return render_wait_rows(3);
     }
@@ -1808,8 +2003,8 @@ fn render_timeline_card(card: &ReplyCard) -> AnyElement {
     let total = card.rows.len();
     for (idx, row) in card.rows.iter().enumerate() {
         let time = row.first().cloned().unwrap_or_default();
-        let what = row.get(1).cloned().unwrap_or_default();
-        let detail = row.get(2).cloned().unwrap_or_default();
+        let what = row.get(1).map(String::as_str).unwrap_or("");
+        let detail = row.get(2).map(String::as_str).unwrap_or("");
         let state_raw = row.get(3).map(String::as_str).unwrap_or("");
         let state = if state_raw.is_empty() {
             ReplyCardState::Pending
@@ -1852,7 +2047,7 @@ fn render_timeline_card(card: &ReplyCard) -> AnyElement {
             );
         }
         top = top.child(
-            text(what)
+            md(what, actions)
                 .whitespace_normal()
                 .text_size(px(theme::font_caption()))
                 .font_weight(FontWeight::MEDIUM)
@@ -1866,7 +2061,7 @@ fn render_timeline_card(card: &ReplyCard) -> AnyElement {
                     .py(px(1.5))
                     .bg(dot_color.opacity(0.12))
                     .child(
-                        text(state_raw.to_string())
+                        md(state_raw, actions)
                             .text_size(px(11.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(dot_color),
@@ -1882,7 +2077,7 @@ fn render_timeline_card(card: &ReplyCard) -> AnyElement {
             .child(top);
         if !detail.is_empty() {
             body = body.child(
-                text(detail)
+                md(detail, actions)
                     .w_full()
                     .min_w(px(0.0))
                     .whitespace_normal()
@@ -1906,7 +2101,7 @@ fn render_timeline_card(card: &ReplyCard) -> AnyElement {
     col.into_element()
 }
 
-fn render_code_card(card: &ReplyCard) -> AnyElement {
+fn render_code_card(card: &ReplyCard, actions: &MobileReplyCardActions) -> AnyElement {
     let raw = card.raw_body.as_deref().unwrap_or("");
     let lang = card.syntax().unwrap_or("");
     let mut root = view().w_full().min_w(px(0.0)).gap(px(8.0));
@@ -1988,7 +2183,7 @@ fn render_code_card(card: &ReplyCard) -> AnyElement {
         let mut notes = view().w_full().min_w(px(0.0)).gap(px(5.0));
         for row in &card.rows {
             let mark = row.first().cloned().unwrap_or_default();
-            let note = row.get(1).cloned().unwrap_or_default();
+            let note = row.get(1).map(String::as_str).unwrap_or("");
             notes = notes.child(
                 view()
                     .w_full()
@@ -1998,13 +2193,17 @@ fn render_code_card(card: &ReplyCard) -> AnyElement {
                     .gap(px(8.0))
                     .child(
                         view()
-                            .flex_shrink_0()
+                            .min_w(px(0.0))
+                            .flex_shrink_1()
+                            .max_w(relative(0.36))
                             .rounded(px(4.5))
                             .px(px(6.0))
                             .py(px(1.5))
                             .bg(info.opacity(0.14))
                             .child(
                                 text(mark)
+                                    .min_w(px(0.0))
+                                    .whitespace_normal()
                                     .font_family(theme::TERMINAL_FONT_FAMILY)
                                     .text_size(px(theme::font_hint()))
                                     .font_weight(FontWeight::MEDIUM)
@@ -2012,7 +2211,7 @@ fn render_code_card(card: &ReplyCard) -> AnyElement {
                             ),
                     )
                     .child(
-                        text(note)
+                        md(note, actions)
                             .flex_1()
                             .min_w(px(0.0))
                             .whitespace_normal()
@@ -2033,14 +2232,15 @@ fn render_todo_card(
     card_key: &str,
     memory: &MobileReplyCardMemory,
     store: MobileReplyCardStore,
+    actions: &MobileReplyCardActions,
 ) -> AnyElement {
     if card.rows.is_empty() {
         return render_wait_rows(3);
     }
     let mut col = view().w_full().min_w(px(0.0)).gap(px(4.0));
     for (idx, row) in card.rows.iter().enumerate() {
-        let what = row.first().cloned().unwrap_or_default();
-        let how = row.get(1).cloned().unwrap_or_default();
+        let what = row.first().map(String::as_str).unwrap_or("");
+        let how = row.get(1).map(String::as_str).unwrap_or("");
         let ticked = memory.ticked_todos.contains(&idx);
         let key_toggle = card_key.to_string();
         let ok = theme::accent_success();
@@ -2069,7 +2269,7 @@ fn render_todo_card(
             });
 
         let mut text_col = view().flex_1().min_w(px(0.0)).gap(px(2.0)).child(
-            text(what)
+            md_passive(what, actions)
                 .w_full()
                 .min_w(px(0.0))
                 .whitespace_normal()
@@ -2083,7 +2283,7 @@ fn render_todo_card(
         );
         if !how.is_empty() {
             text_col = text_col.child(
-                text(how)
+                md_passive(how, actions)
                     .w_full()
                     .min_w(px(0.0))
                     .whitespace_normal()
@@ -2278,8 +2478,8 @@ fn render_choice_card(
 
     for row in &card.rows {
         let option = row.first().cloned().unwrap_or_default();
-        let why = row.get(1).cloned().unwrap_or_default();
-        let cost = row.get(2).cloned().unwrap_or_default();
+        let why = row.get(1).map(String::as_str).unwrap_or("");
+        let cost = row.get(2).map(String::as_str).unwrap_or("");
         let is_best = best
             .as_deref()
             .is_some_and(|b| option.trim().to_ascii_lowercase() == b);
@@ -2293,7 +2493,7 @@ fn render_choice_card(
             .items_center()
             .gap(px(6.0))
             .child(
-                text(option.clone())
+                md_passive(&option, actions)
                     .whitespace_normal()
                     .text_size(px(theme::font_caption()))
                     .font_weight(FontWeight::SEMIBOLD)
@@ -2315,15 +2515,27 @@ fn render_choice_card(
             );
         }
 
+        let stack_cost = should_stack_trailing_cell(cost, MAX_INLINE_TRAILING_COLS);
         let mut left = view().flex_1().min_w(px(0.0)).gap(px(3.0)).child(head);
         if !why.is_empty() {
             left = left.child(
-                text(why)
+                md_passive(why, actions)
                     .w_full()
                     .min_w(px(0.0))
                     .whitespace_normal()
                     .text_size(px(theme::font_micro()))
                     .line_height(theme::line_height_for(theme::font_micro()))
+                    .text_color(theme::text_muted),
+            );
+        }
+        if !cost.is_empty() && stack_cost {
+            left = left.child(
+                md_passive(cost, actions)
+                    .w_full()
+                    .min_w(px(0.0))
+                    .whitespace_normal()
+                    .text_size(px(theme::font_hint()))
+                    .line_height(theme::line_height_for(theme::font_hint()))
                     .text_color(theme::text_muted),
             );
         }
@@ -2354,11 +2566,16 @@ fn render_choice_card(
             .justify_between()
             .gap(px(8.0))
             .child(left);
-        if !cost.is_empty() {
+        if !cost.is_empty() && !stack_cost {
             item = item.child(
-                text(cost)
-                    .flex_shrink_0()
+                md_passive(cost, actions)
+                    .min_w(px(0.0))
+                    .flex_shrink_1()
+                    .max_w(relative(0.38))
+                    .whitespace_normal()
+                    .text_right()
                     .text_size(px(theme::font_hint()))
+                    .line_height(theme::line_height_for(theme::font_hint()))
                     .text_color(theme::text_muted),
             );
         }
@@ -2435,7 +2652,7 @@ fn render_ask_card(
                 .items_center()
                 .justify_center()
                 .child(
-                    text(opt)
+                    md_passive(&opt, actions)
                         .text_size(px(theme::font_micro()))
                         .font_weight(if is_sel {
                             FontWeight::SEMIBOLD
@@ -2467,7 +2684,7 @@ fn render_ask_card(
                 .min_w(px(0.0))
                 .gap(px(6.0))
                 .child(
-                    text(question)
+                    md(&question, actions)
                         .w_full()
                         .min_w(px(0.0))
                         .whitespace_normal()
@@ -2593,8 +2810,11 @@ fn render_form_card(
             .child(field_input);
         if !unit.is_empty() {
             field_box = field_box.child(
-                text(unit)
-                    .flex_shrink_0()
+                md_passive(&unit, actions)
+                    .min_w(px(0.0))
+                    .flex_shrink_1()
+                    .max_w(relative(0.35))
+                    .truncate()
                     .text_size(px(theme::font_hint()))
                     .text_color(theme::text_muted),
             );
@@ -2606,7 +2826,7 @@ fn render_form_card(
                 .min_w(px(0.0))
                 .gap(px(4.0))
                 .child(
-                    text(name)
+                    md(&name, actions)
                         .text_size(px(theme::font_micro()))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme::text_secondary),
@@ -2771,5 +2991,34 @@ mod tests {
         config.viewport = nsh_core::geometry::Size::new(px(390.0), px(400.0));
         let mut app = Headless::start(config).unwrap();
         app.wait_for("Use cargo clippy before commit.").unwrap();
+    }
+
+    #[component]
+    fn MobileReplyCardInlineMarkdownRoot() -> impl IntoElement {
+        markdown::install_text_view_parts();
+        let md = concat!(
+            "```vibex-card summary\n",
+            "title: `0.12.0` **升级评估**\n",
+            "| Field | Value |\n",
+            "| --- | --- |\n",
+            "| 风险 | **无 P0 崩溃**，详见 [session/mod.rs](file:///work/session/mod.rs#L5555) 与 `top_glass`（卡顿 ~0.5s 而非 ~~旧方案~~） |\n",
+            "```",
+        );
+        view().size_full().child(markdown::static_block(
+            md.to_string(),
+            theme::font_body(),
+            theme::foreground,
+        ))
+    }
+
+    #[test]
+    fn mobile_reply_card_renders_inline_markdown_without_raw_delimiters() {
+        let mut config = EngineConfig::new(Root::of::<MobileReplyCardInlineMarkdownRoot>());
+        config.viewport = nsh_core::geometry::Size::new(px(390.0), px(720.0));
+        let mut app = Headless::start(config).unwrap();
+
+        app.wait_for("0.12.0 升级评估").unwrap();
+        app.wait_for("无 P0 崩溃，详见 session/mod.rs 与 top_glass（卡顿 ~0.5s 而非 旧方案）")
+            .unwrap();
     }
 }

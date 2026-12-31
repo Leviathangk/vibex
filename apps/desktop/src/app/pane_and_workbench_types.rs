@@ -465,6 +465,299 @@ pub(in crate::app) fn render_timeline_bottom_control_element(
     }
 }
 
+/// Isolated width-transition spacer view for docked side panels (inline left
+/// sidebar, docked preview / unified right panel, and docked right rail).
+///
+/// `AnimationElement` calls `Window::request_animation_frame()` on
+/// `window.current_view()`. Applying `Transition::width` directly inside
+/// `VibexWorkbench::render` therefore notified `VibexWorkbench` on every vsync
+/// frame of the 200ms slide, firing every `cx.observe(workbench, ...)` boundary
+/// (`SidebarView`, `TitleBarView`, `TimelineView`, `TimelineSurfaceView`,
+/// `ComposerView`, `TurnPreviewRailView`, `ChildAgentRailView`). Hosting the
+/// animating spacer in its own element-state-backed view keeps all animation
+/// notifications local to the spacer so unchanged siblings remain retained and
+/// the timeline / composer stay on their passthrough shells.
+pub(in crate::app) struct DockedPanelSpacerView {
+    pub(in crate::app) scope: &'static str,
+    pub(in crate::app) animation_state: SidebarAnimationState,
+}
+
+impl Render for DockedPanelSpacerView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        Transition::new(SIDEBAR_INLINE_TRANSITION_DURATION)
+            .ease(motion::EASE_OUT.easing())
+            .width(
+                px(self.animation_state.from_value),
+                px(self.animation_state.target_value),
+            )
+            .apply(
+                div().h_full().flex_none(),
+                sidebar_animation_id(self.scope, self.animation_state),
+            )
+    }
+}
+
+/// Renders the in-flow width spacer for a docked side panel.
+///
+/// Resting frames emit a plain zero-overhead fixed-width `div`; travelling
+/// frames mount a fresh [`DockedPanelSpacerView`] via `with_element_state`
+/// (deliberately avoiding `use_keyed_state`, which observes the entity and
+/// would notify `VibexWorkbench` on every frame). Keeping the outer
+/// `{scope}-panel-width-slot` wrapper constant preserves the sibling panel
+/// subtree's `GlobalElementId` across resting and travelling transitions.
+pub(in crate::app) fn render_docked_panel_width_spacer(
+    scope: &'static str,
+    animation_state: SidebarAnimationState,
+    animate: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let slot_id = ElementId::Name(SharedString::from(format!("{scope}-panel-width-slot")));
+    let inner = if !animate || !animation_state.is_travelling() {
+        div()
+            .h_full()
+            .flex_none()
+            .w(px(animation_state.target_value))
+            .into_any_element()
+    } else {
+        let key = sidebar_animation_id(scope, animation_state);
+        let entity = window.with_global_id(key, |global_id, window| {
+            window.with_element_state::<Entity<DockedPanelSpacerView>, _>(global_id, |state, _| {
+                let entity = state.unwrap_or_else(|| {
+                    cx.new(|_| DockedPanelSpacerView {
+                        scope,
+                        animation_state,
+                    })
+                });
+                (entity.clone(), entity)
+            })
+        });
+        entity.into_any_element()
+    };
+    div()
+        .id(slot_id)
+        .h_full()
+        .flex_none()
+        .child(inner)
+        .into_any_element()
+}
+
+/// Horizontal anchor rule for the locked single-session conversation column
+/// while a docked side panel animates open or closed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::app) enum TimelineDockLockAnchor {
+    /// Center the locked surface in the live sheet (`(W - locked) * 0.5`).
+    /// Used when both endpoints share identical prose width and insets, or
+    /// when both left and right panels travel simultaneously.
+    Center,
+    /// A right docked panel is travelling (the center sheet's left edge is
+    /// stationary). Tracks the live viewport's natural centered column
+    /// (`max((W - cap) * 0.5, inset)`) so the prose's left edge never jumps on
+    /// open or close, never overlaps the left turn-preview rail, and glides
+    /// smoothly into center without stalling on the left until settle.
+    Start,
+    /// The left inline sidebar is travelling (the center sheet's right edge is
+    /// stationary). Mirror of [`Self::Start`]: tracks
+    /// `min((W + cap) * 0.5, W - inset)` so the prose's right edge stays
+    /// anchored while narrow and glides smoothly into center once above the
+    /// content cap.
+    End,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::app) struct TimelineDockWidthLock {
+    /// Fixed layout width held by `TimelineSurfaceView` across the transition
+    /// (the transition's target inner width `end_inner`).
+    pub(in crate::app) width: f32,
+    pub(in crate::app) anchor: TimelineDockLockAnchor,
+    /// Effective horizontal inset inside [`Self::width`] (`session_content_insets`).
+    pub(in crate::app) inset: f32,
+    /// Effective prose box width inside [`Self::width`] (`timeline_content_width`).
+    pub(in crate::app) prose_width: f32,
+    /// Optional session content max-width cap (`Narrow` / `Standard`; `None` for `Full`).
+    pub(in crate::app) content_max_width: Option<f32>,
+    /// Whether `ComposerView` shares this fixed-width lock container.
+    ///
+    /// True when the center sheet is narrowing (`end_inner <= start_inner`,
+    /// e.g. opening a panel) so `ComposerView` stays unclipped, shares the
+    /// timeline's exact right edge, and avoids calling `VibexWorkbench::update`
+    /// while stationary. False when expanding (`end_inner > start_inner`, e.g.
+    /// closing a panel) so the composer pill smoothly expands along the
+    /// retracting panel seam without clipping its right-side controls.
+    pub(in crate::app) lock_composer: bool,
+}
+
+impl TimelineDockWidthLock {
+    /// Horizontal offset applied to the locked [`Self::width`] surface inside a
+    /// live center sheet of width `viewport_width`.
+    ///
+    /// Evaluates to `0.0` once `viewport_width == self.width`, guaranteeing a
+    /// zero-pixel handoff when the lock releases on settle.
+    pub(in crate::app) fn offset_x_for_viewport(&self, viewport_width: f32) -> f32 {
+        if !viewport_width.is_finite() || viewport_width <= 0.0 {
+            return 0.0;
+        }
+        let locked_prose_left = ((self.width - self.prose_width) * 0.5).max(0.0);
+        match self.anchor {
+            TimelineDockLockAnchor::Center => (viewport_width - self.width) * 0.5,
+            TimelineDockLockAnchor::Start => {
+                let live_prose_left = match self.content_max_width {
+                    Some(cap) => ((viewport_width - cap) * 0.5).max(self.inset),
+                    None => self.inset,
+                };
+                live_prose_left - locked_prose_left
+            }
+            TimelineDockLockAnchor::End => {
+                let locked_prose_right = self.width - locked_prose_left;
+                let live_prose_right = match self.content_max_width {
+                    Some(cap) => ((viewport_width + cap) * 0.5).min(viewport_width - self.inset),
+                    None => viewport_width - self.inset,
+                };
+                live_prose_right - locked_prose_right
+            }
+        }
+    }
+
+    pub(in crate::app) fn composer_lock(self) -> Option<Self> {
+        self.lock_composer.then_some(self)
+    }
+}
+
+/// Layout wrapper that holds a conversation surface at its target width during
+/// a docked side-panel transition while translating its horizontal origin in
+/// lockstep with the live laid-out sheet width.
+///
+/// Driving the offset from `bounds.size.width` inside `prepaint` keeps motion
+/// frame-synchronized with [`DockedPanelSpacerView`] (zero clock drift) while
+/// keeping `GlobalElementId` stable across resting and travelling frames.
+pub(in crate::app) struct TimelineDockLockContainer {
+    lock: Option<TimelineDockWidthLock>,
+    fill_height: bool,
+    child: AnyElement,
+}
+
+impl TimelineDockLockContainer {
+    pub(in crate::app) fn new(
+        lock: Option<TimelineDockWidthLock>,
+        fill_height: bool,
+        child: AnyElement,
+    ) -> Self {
+        Self {
+            lock,
+            fill_height,
+            child,
+        }
+    }
+}
+
+impl Element for TimelineDockLockContainer {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let mut style = gpui::Style {
+            display: gpui::Display::Flex,
+            flex_direction: gpui::FlexDirection::Row,
+            ..Default::default()
+        };
+        style.size.width = relative(1.0).into();
+        style.min_size.width = px(0.0).into();
+        if self.fill_height {
+            style.size.height = relative(1.0).into();
+            style.min_size.height = px(0.0).into();
+            style.overflow = point(gpui::Overflow::Hidden, gpui::Overflow::Hidden);
+        } else {
+            style.flex_shrink = 0.0;
+        }
+        let child_layout = self.child.request_layout(window, cx);
+        (window.request_layout(style, [child_layout], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let offset_x = self
+            .lock
+            .map(|lock| lock.offset_x_for_viewport(f32::from(bounds.size.width)))
+            .unwrap_or(0.0);
+        let mut prepaint_child = |window: &mut Window| {
+            if offset_x.abs() >= 0.01 {
+                window.with_element_offset(point(px(offset_x), px(0.0)), |window| {
+                    self.child.prepaint(window, cx);
+                });
+            } else {
+                self.child.prepaint(window, cx);
+            }
+        };
+        if self.fill_height {
+            window.with_content_mask(Some(gpui::ContentMask { bounds }), prepaint_child);
+        } else {
+            prepaint_child(window);
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _layout: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if self.fill_height {
+            window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+                self.child.paint(window, cx);
+            });
+        } else {
+            self.child.paint(window, cx);
+        }
+    }
+}
+
+pub(in crate::app) fn render_timeline_dock_locked_slot(
+    lock: Option<TimelineDockWidthLock>,
+    fill_height: bool,
+    child: AnyElement,
+) -> AnyElement {
+    let inner = div()
+        .when(fill_height, |el| {
+            el.h_full().min_h_0().flex().flex_col().overflow_hidden()
+        })
+        .when_else(
+            lock.is_some(),
+            |el| {
+                el.w(px(lock.map(|lock| lock.width).unwrap_or_default()))
+                    .flex_none()
+            },
+            |el| el.flex_1().min_w_0(),
+        )
+        .child(child)
+        .into_any_element();
+    TimelineDockLockContainer::new(lock, fill_height, inner).into_any_element()
+}
+
 /// Cached shell handles allowing [`TimelineView`] to pass through streaming
 /// delta frames (`timeline_surface_only`), 30fps transcript animations, and
 /// composer/companion ticks without calling `workbench.update(cx)` — which
@@ -473,6 +766,8 @@ pub(in crate::app) fn render_timeline_bottom_control_element(
 pub(in crate::app) struct TimelineShellSnapshot {
     pub(in crate::app) session_id: Option<VibexSessionId>,
     pub(in crate::app) passthrough_safe: bool,
+    pub(in crate::app) floating_sheets: bool,
+    pub(in crate::app) locked_content_width: Option<TimelineDockWidthLock>,
     pub(in crate::app) timeline_scroll: gpui::ListState,
     pub(in crate::app) surface_view: Entity<TimelineSurfaceView>,
     pub(in crate::app) composer_view: Entity<ComposerView>,
@@ -522,12 +817,15 @@ pub(in crate::app) fn render_timeline_passthrough_shell(
                 });
             });
         })
-        .child(
+        .child(render_timeline_dock_locked_slot(
+            snapshot.locked_content_width,
+            true,
             snapshot
                 .surface_view
                 .clone()
-                .cached(StyleRefinement::default().size_full()),
-        )
+                .cached(StyleRefinement::default().size_full())
+                .into_any_element(),
+        ))
         .child(crate::gpui_ext::pinned_scrollbar_overlay(
             ElementId::Name(
                 format!(
@@ -553,7 +851,9 @@ pub(in crate::app) fn render_timeline_passthrough_shell(
         .min_w_0()
         .justify_end()
         .overflow_hidden()
-        .bg(cx.theme().background)
+        .when(!snapshot.floating_sheets, |this| {
+            this.bg(cx.theme().background)
+        })
         .child(
             v_flex()
                 .relative()
@@ -575,7 +875,13 @@ pub(in crate::app) fn render_timeline_passthrough_shell(
                     ))
                 }),
         )
-        .child(snapshot.composer_view.clone())
+        .child(render_timeline_dock_locked_slot(
+            snapshot
+                .locked_content_width
+                .and_then(TimelineDockWidthLock::composer_lock),
+            false,
+            snapshot.composer_view.clone().into_any_element(),
+        ))
         .when_some(snapshot.rail_view.clone(), |this, rail| {
             this.child(
                 div()
@@ -603,6 +909,7 @@ pub(in crate::app) fn render_timeline_passthrough_shell(
 pub(in crate::app) struct TimelineView {
     pub(in crate::app) workbench: WeakEntity<VibexWorkbench>,
     pub(in crate::app) sync_needed: bool,
+    pub(in crate::app) passthrough_notify_only: bool,
     pub(in crate::app) last_rem_size: Pixels,
     pub(in crate::app) cached_shell: Option<TimelineShellSnapshot>,
     #[cfg(test)]
@@ -618,21 +925,46 @@ impl TimelineView {
         // refresh this boundary instead of being dropped.
         cx.observe(workbench, |this, _, cx| {
             this.sync_needed = true;
+            this.passthrough_notify_only = false;
             cx.notify();
         })
         .detach();
         cx.observe_self(|this, _| {
+            if std::mem::take(&mut this.passthrough_notify_only) {
+                return;
+            }
             this.sync_needed = true;
         })
         .detach();
         Self {
             workbench: workbench.downgrade(),
             sync_needed: true,
+            passthrough_notify_only: false,
             last_rem_size: px(0.0),
             cached_shell: None,
             #[cfg(test)]
             render_count: Cell::new(0),
         }
+    }
+
+    /// Notifies `TimelineView` to render its lightweight passthrough shell
+    /// without calling `VibexWorkbench::update`.
+    ///
+    /// Discrete mouse-wheel smoothing updates `ListState` via
+    /// `set_offset_from_scrollbar`, which queues its scroll record in
+    /// `gpui-fast`'s thread-local `OFFSETS_SET` rather than immediately in
+    /// `window.fast_layers.scrolls.scrolled_sources`. If `TimelineView` stayed
+    /// unnotified beside a clean sibling offset reader (`TurnPreviewRailView`
+    /// or `ScrollbarOverlay`), `gpui-fast 0.1.25` would enter
+    /// `try_splice_prepaint`, drain `OFFSETS_SET` mid-prepaint, roll back the
+    /// transaction without clearing `layer.rows.frame`, and panic in
+    /// `DispatchTree::set_active_node` (`key_dispatch.rs:179`). Taking the
+    /// passthrough notify skips splicing altogether while keeping
+    /// `TimelineSurfaceView`'s scroll layer composited and `VibexWorkbench`
+    /// untouched.
+    pub(in crate::app) fn notify_passthrough_only(&mut self, cx: &mut Context<Self>) {
+        self.passthrough_notify_only = true;
+        cx.notify();
     }
 }
 

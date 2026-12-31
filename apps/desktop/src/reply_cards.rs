@@ -5,14 +5,13 @@
 //! hover-revealed tools, and lossless Markdown/table fallback).
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, VecDeque, hash_map::DefaultHasher};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque, hash_map::DefaultHasher};
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use ::markdown::{Constructs, ParseOptions, mdast};
 use gpui::{
     AnyElement, App, BorderStyle, Bounds, ClipboardItem, Corners, CursorStyle, Edges, Element,
     ElementId, Entity, FontStyle, FontWeight, GlobalElementId, HighlightStyle, Hitbox,
@@ -37,13 +36,14 @@ use gpui_component::{
 };
 use vibex_core::{FileEntryKind, IntelligentUiMode, UiTableColumn};
 use vibex_desktop_model::file_icon_descriptor;
-use vibex_ui::markdown::{CJK_EMPHASIS_MARK, mark_cjk_emphasis};
 use vibex_ui::reply_cards::{
-    ReplyCard, ReplyCardKind, ReplyCardState, classify_state_token, extract_reply_card_fence_meta,
+    InlineStyleFlags, ReplyCard, ReplyCardKind, ReplyCardState, ReplyCardSummaryLayout,
+    classify_state_token, contains_inline_markdown_syntax, extract_reply_card_fence_meta,
     extract_unit, is_no_token, is_yes_token, lower_is_better_unit, parse_file_diff_counts,
-    parse_numeric_value, parse_reply_card, split_option_list,
+    parse_inline_markdown as parse_shared_inline_markdown, parse_numeric_value, parse_reply_card,
+    should_stack_visible_trailing_text, split_option_list,
 };
-use vibex_ui::ui_surface::compute_table_column_weights;
+use vibex_ui::ui_surface::{compute_table_column_weights, display_text_width};
 
 use crate::assets::file_icon;
 use crate::locale::{self, ResolvedLocale};
@@ -54,6 +54,8 @@ use crate::markdown::{
 
 const REPLY_CARD_NODE_NAME: &str = "vibex-reply-card";
 const MAX_REPLY_CARD_SELECTION_SURFACES: usize = 64;
+const INLINE_MARKDOWN_CACHE_CAPACITY: usize = 512;
+const MAX_INLINE_TRAILING_COLS: usize = 28;
 
 /// How a selectable text run joins with a preceding run on the same visual row
 /// when copied to the clipboard.
@@ -458,262 +460,242 @@ impl Element for ReplyCardSelectionFrame {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct InlineStyleFlags {
-    bold: bool,
-    italic: bool,
-    strikethrough: bool,
-    code: bool,
-    link: bool,
+type InlineSpanSlice = Arc<[(Range<usize>, InlineStyleFlags)]>;
+type InlineCodeRangeSlice = Arc<[Range<usize>]>;
+type InlineLinkSlice = Arc<[(Range<usize>, String)]>;
+
+fn empty_inline_spans() -> InlineSpanSlice {
+    static EMPTY: OnceLock<InlineSpanSlice> = OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::from([])))
 }
 
-impl InlineStyleFlags {
-    fn is_plain(self) -> bool {
-        !self.bold && !self.italic && !self.strikethrough && !self.code && !self.link
-    }
+fn empty_inline_code_ranges() -> InlineCodeRangeSlice {
+    static EMPTY: OnceLock<InlineCodeRangeSlice> = OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::from([])))
+}
+
+fn empty_inline_links() -> InlineLinkSlice {
+    static EMPTY: OnceLock<InlineLinkSlice> = OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::from([])))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ParsedInlineMarkdown {
-    text: String,
-    spans: Vec<(Range<usize>, InlineStyleFlags)>,
-    code_ranges: Vec<Range<usize>>,
-    links: Vec<(Range<usize>, String)>,
+    text: SharedString,
+    spans: InlineSpanSlice,
+    code_ranges: InlineCodeRangeSlice,
+    links: InlineLinkSlice,
 }
 
-fn contains_inline_markdown_syntax(raw: &str) -> bool {
-    raw.bytes()
-        .any(|b| matches!(b, b'`' | b'*' | b'_' | b'~' | b'[' | b'<' | b'\\' | b'&'))
-        || raw.contains("http://")
-        || raw.contains("https://")
-}
-
-fn inline_markdown_parse_options() -> ParseOptions {
-    ParseOptions {
-        constructs: Constructs {
-            attention: true,
-            autolink: true,
-            character_escape: true,
-            character_reference: true,
-            code_text: true,
-            gfm_autolink_literal: true,
-            gfm_strikethrough: true,
-            hard_break_escape: true,
-            hard_break_trailing: true,
-            label_start_image: true,
-            label_start_link: true,
-            label_end: true,
-            // Keep block syntax inert so table cells like `#9262`, `- item`,
-            // or `1. step` render as inline text rather than headings/lists.
-            block_quote: false,
-            code_indented: false,
-            code_fenced: false,
-            definition: false,
-            frontmatter: false,
-            gfm_footnote_definition: false,
-            gfm_label_start_footnote: false,
-            gfm_table: false,
-            gfm_task_list_item: false,
-            heading_atx: false,
-            heading_setext: false,
-            html_flow: false,
-            html_text: false,
-            list_item: false,
-            math_flow: false,
-            math_text: false,
-            mdx_esm: false,
-            mdx_expression_flow: false,
-            mdx_expression_text: false,
-            mdx_jsx_flow: false,
-            mdx_jsx_text: false,
-            thematic_break: false,
-        },
-        gfm_strikethrough_single_tilde: false,
-        ..ParseOptions::default()
-    }
-}
-
-fn push_inline_leaf(
-    out: &mut ParsedInlineMarkdown,
-    raw_piece: &str,
-    strip_cjk_marks: bool,
-    flags: InlineStyleFlags,
-    link_url: Option<&str>,
-) {
-    let start = out.text.len();
-    if strip_cjk_marks && raw_piece.contains(CJK_EMPHASIS_MARK) {
-        for ch in raw_piece.chars() {
-            if ch != CJK_EMPHASIS_MARK {
-                out.text.push(ch);
-            }
+impl ParsedInlineMarkdown {
+    fn plain(raw: &str) -> Self {
+        Self {
+            text: SharedString::from(raw.to_string()),
+            spans: empty_inline_spans(),
+            code_ranges: empty_inline_code_ranges(),
+            links: empty_inline_links(),
         }
-    } else {
-        out.text.push_str(raw_piece);
     }
-    let end = out.text.len();
-    if end <= start {
-        return;
+
+    fn from_shared(parsed: vibex_ui::reply_cards::ParsedInlineMarkdown) -> Self {
+        Self {
+            text: SharedString::from(parsed.text),
+            spans: if parsed.spans.is_empty() {
+                empty_inline_spans()
+            } else {
+                Arc::from(parsed.spans)
+            },
+            code_ranges: if parsed.code_ranges.is_empty() {
+                empty_inline_code_ranges()
+            } else {
+                Arc::from(parsed.code_ranges)
+            },
+            links: if parsed.links.is_empty() {
+                empty_inline_links()
+            } else {
+                Arc::from(parsed.links)
+            },
+        }
     }
-    if !flags.is_plain() {
-        out.spans.push((start..end, flags));
+}
+
+struct InlineMarkdownLruCache {
+    capacity: usize,
+    clock: u64,
+    entries: HashMap<String, (ParsedInlineMarkdown, u64)>,
+}
+
+impl InlineMarkdownLruCache {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            clock: 0,
+            entries: HashMap::new(),
+        }
     }
-    if flags.code {
-        out.code_ranges.push(start..end);
+
+    fn tick(&mut self) -> u64 {
+        self.clock = self.clock.wrapping_add(1);
+        self.clock
     }
-    if let Some(url) = link_url.filter(|u| !u.is_empty()) {
-        if let Some((prev_range, prev_url)) = out.links.last_mut()
-            && prev_range.end == start
-            && prev_url == url
+
+    fn get(&mut self, raw: &str) -> Option<ParsedInlineMarkdown> {
+        let stamp = self.tick();
+        let (parsed, last_used) = self.entries.get_mut(raw)?;
+        *last_used = stamp;
+        Some(parsed.clone())
+    }
+
+    fn insert(&mut self, raw: String, parsed: ParsedInlineMarkdown) {
+        let stamp = self.tick();
+        if let Some(entry) = self.entries.get_mut(&raw) {
+            *entry = (parsed, stamp);
+            return;
+        }
+        if self.entries.len() >= self.capacity
+            && let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, used))| *used)
+                .map(|(k, _)| k.clone())
         {
-            prev_range.end = end;
-        } else {
-            out.links.push((start..end, url.to_string()));
+            self.entries.remove(&oldest_key);
         }
+        self.entries.insert(raw, (parsed, stamp));
+    }
+
+    #[cfg(test)]
+    fn clear(&mut self) {
+        self.clock = 0;
+        self.entries.clear();
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
     }
 }
 
-fn collect_inline_mdast(
-    node: &mdast::Node,
-    out: &mut ParsedInlineMarkdown,
-    strip_cjk_marks: bool,
-    flags: InlineStyleFlags,
-    link_url: Option<&str>,
-) {
-    match node {
-        mdast::Node::Root(root) => {
-            for (ix, child) in root.children.iter().enumerate() {
-                if ix > 0 && !out.text.is_empty() && !out.text.ends_with('\n') {
-                    out.text.push('\n');
-                }
-                collect_inline_mdast(child, out, strip_cjk_marks, flags, link_url);
-            }
-        }
-        mdast::Node::Paragraph(paragraph) => {
-            for child in &paragraph.children {
-                collect_inline_mdast(child, out, strip_cjk_marks, flags, link_url);
-            }
-        }
-        mdast::Node::Text(text) => {
-            push_inline_leaf(out, &text.value, strip_cjk_marks, flags, link_url);
-        }
-        mdast::Node::InlineCode(code) => {
-            let code_flags = InlineStyleFlags {
-                code: true,
-                ..flags
-            };
-            push_inline_leaf(out, &code.value, strip_cjk_marks, code_flags, link_url);
-        }
-        mdast::Node::Strong(strong) => {
-            let strong_flags = InlineStyleFlags {
-                bold: true,
-                ..flags
-            };
-            for child in &strong.children {
-                collect_inline_mdast(child, out, strip_cjk_marks, strong_flags, link_url);
-            }
-        }
-        mdast::Node::Emphasis(em) => {
-            let em_flags = InlineStyleFlags {
-                italic: true,
-                ..flags
-            };
-            for child in &em.children {
-                collect_inline_mdast(child, out, strip_cjk_marks, em_flags, link_url);
-            }
-        }
-        mdast::Node::Delete(del) => {
-            let del_flags = InlineStyleFlags {
-                strikethrough: true,
-                ..flags
-            };
-            for child in &del.children {
-                collect_inline_mdast(child, out, strip_cjk_marks, del_flags, link_url);
-            }
-        }
-        mdast::Node::Link(link) => {
-            let url = link.url.trim();
-            let link_flags = InlineStyleFlags {
-                link: !url.is_empty(),
-                ..flags
-            };
-            if link.children.is_empty() && !url.is_empty() {
-                push_inline_leaf(out, url, strip_cjk_marks, link_flags, Some(url));
-            } else {
-                for child in &link.children {
-                    collect_inline_mdast(
-                        child,
-                        out,
-                        strip_cjk_marks,
-                        link_flags,
-                        (!url.is_empty()).then_some(url),
-                    );
-                }
-            }
-        }
-        mdast::Node::Image(image) => {
-            let label = if image.alt.is_empty() {
-                image.url.as_str()
-            } else {
-                image.alt.as_str()
-            };
-            push_inline_leaf(out, label, strip_cjk_marks, flags, link_url);
-        }
-        mdast::Node::Break(_) => {
-            out.text.push('\n');
-        }
-        mdast::Node::Html(html) => {
-            push_inline_leaf(out, &html.value, strip_cjk_marks, flags, link_url);
-        }
-        other => {
-            if let Some(children) = other.children() {
-                for child in children {
-                    collect_inline_mdast(child, out, strip_cjk_marks, flags, link_url);
-                }
-            }
-        }
-    }
+thread_local! {
+    static INLINE_MARKDOWN_CACHE: RefCell<InlineMarkdownLruCache> =
+        RefCell::new(InlineMarkdownLruCache::new(INLINE_MARKDOWN_CACHE_CAPACITY));
+}
+
+#[cfg(test)]
+thread_local! {
+    static INLINE_MARKDOWN_AST_PARSE_COUNT: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+fn parse_inline_markdown_uncached(raw: &str) -> ParsedInlineMarkdown {
+    #[cfg(test)]
+    INLINE_MARKDOWN_AST_PARSE_COUNT.with(|count| count.set(count.get() + 1));
+
+    ParsedInlineMarkdown::from_shared(parse_shared_inline_markdown(raw))
 }
 
 fn parse_inline_markdown(raw: &str) -> ParsedInlineMarkdown {
     if raw.is_empty() || !contains_inline_markdown_syntax(raw) {
-        return ParsedInlineMarkdown {
-            text: raw.to_string(),
-            spans: Vec::new(),
-            code_ranges: Vec::new(),
-            links: Vec::new(),
-        };
+        return ParsedInlineMarkdown::plain(raw);
     }
 
-    let (marked, marks) = mark_cjk_emphasis(raw);
-    let strip_cjk_marks = !marks.is_empty();
-    let Ok(root) = ::markdown::to_mdast(&marked, &inline_markdown_parse_options()) else {
-        return ParsedInlineMarkdown {
-            text: raw.to_string(),
-            spans: Vec::new(),
-            code_ranges: Vec::new(),
-            links: Vec::new(),
-        };
-    };
-
-    let mut out = ParsedInlineMarkdown {
-        text: String::with_capacity(raw.len()),
-        spans: Vec::new(),
-        code_ranges: Vec::new(),
-        links: Vec::new(),
-    };
-    collect_inline_mdast(
-        &root,
-        &mut out,
-        strip_cjk_marks,
-        InlineStyleFlags::default(),
-        None,
-    );
-    if out.text.is_empty() && !raw.is_empty() {
-        out.text = raw.to_string();
+    if let Some(cached) = INLINE_MARKDOWN_CACHE.with(|cache| cache.borrow_mut().get(raw)) {
+        return cached;
     }
-    out
+
+    let parsed = parse_inline_markdown_uncached(raw);
+    INLINE_MARKDOWN_CACHE.with(|cache| {
+        cache.borrow_mut().insert(raw.to_string(), parsed.clone());
+    });
+    parsed
 }
 
+fn prewarm_inline_markdown_str(raw: &str) {
+    if !raw.is_empty() && contains_inline_markdown_syntax(raw) {
+        let _ = parse_inline_markdown(raw);
+    }
+}
+
+fn should_stack_trailing_cell(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.contains('\n') {
+        return true;
+    }
+    let parsed = parse_inline_markdown(raw);
+    should_stack_visible_trailing_text(&parsed.text, MAX_INLINE_TRAILING_COLS)
+}
+
+fn should_stack_trailing_pair(primary: &str, secondary: &str) -> bool {
+    if secondary.trim().is_empty() {
+        return should_stack_trailing_cell(primary);
+    }
+    if primary.contains('\n') || secondary.contains('\n') {
+        return true;
+    }
+    let primary_parsed = parse_inline_markdown(primary);
+    let secondary_parsed = parse_inline_markdown(secondary);
+    let combined_width = display_text_width(primary_parsed.text.trim())
+        + 1
+        + display_text_width(secondary_parsed.text.trim());
+    combined_width > MAX_INLINE_TRAILING_COLS
+}
+
+/// Pre-warms the bounded thread-local inline Markdown LRU cache for every text
+/// field on `card` during [`ReplyCardMarkdownPlugin::parse`] so hover and
+/// text-selection drag redraws perform zero `::markdown::to_mdast` parses.
+fn prewarm_reply_card_inline_markdown(card: &ReplyCard) {
+    if let Some(title) = card.title() {
+        prewarm_inline_markdown_str(title);
+    }
+    if let Some(caption) = card.caption() {
+        prewarm_inline_markdown_str(caption);
+    }
+    if let Some(recommended) = card.recommended() {
+        prewarm_inline_markdown_str(recommended);
+    }
+    if let Some(unit) = card.unit() {
+        prewarm_inline_markdown_str(unit);
+    }
+    if let Some(baseline) = card.baseline() {
+        prewarm_inline_markdown_str(baseline);
+    }
+    if let Some(recipient) = card.recipient() {
+        prewarm_inline_markdown_str(recipient);
+    }
+    if let Some(subject) = card.subject() {
+        prewarm_inline_markdown_str(subject);
+    }
+    if let Some(action) = card.action_label() {
+        prewarm_inline_markdown_str(action);
+    }
+    if let Some(headers) = card.headers.as_ref() {
+        for header in headers {
+            prewarm_inline_markdown_str(header);
+        }
+    }
+    for row in &card.rows {
+        for cell in row {
+            prewarm_inline_markdown_str(cell);
+        }
+        if card.kind == ReplyCardKind::Survey
+            && let Some(options_cell) = row.get(1)
+        {
+            for option in split_option_list(options_cell) {
+                prewarm_inline_markdown_str(&option);
+            }
+        }
+        if card.headers.as_ref().is_none_or(Vec::is_empty) && row.len() > 1 {
+            let joined = row.join(" · ");
+            prewarm_inline_markdown_str(&joined);
+        }
+    }
+    for line in &card.fallback_text {
+        prewarm_inline_markdown_str(line);
+    }
+}
 fn link_at_position<'a>(
     layout: &TextLayout,
     links: &'a [(Range<usize>, String)],
@@ -759,7 +741,7 @@ impl<'a> CardTextRenderCtx<'a> {
 
         let mut highlights: Vec<(Range<usize>, HighlightStyle)> =
             Vec::with_capacity(parsed.spans.len());
-        for (range, flags) in parsed.spans {
+        for (range, flags) in parsed.spans.iter() {
             let mut style = HighlightStyle::default();
             if flags.bold {
                 style.font_weight = Some(FontWeight::SEMIBOLD);
@@ -785,7 +767,7 @@ impl<'a> CardTextRenderCtx<'a> {
             {
                 style.color = Some(fg);
             }
-            highlights.push((range, style));
+            highlights.push((range.clone(), style));
         }
 
         let font_overrides: Vec<(Range<usize>, SharedString)> = parsed
@@ -820,9 +802,9 @@ struct CardSelectableText {
     text: SharedString,
     styled_text: StyledText,
     join: CardRunJoin,
-    code_ranges: Vec<Range<usize>>,
+    code_ranges: InlineCodeRangeSlice,
     code_bg: Option<Hsla>,
-    links: Vec<(Range<usize>, String)>,
+    links: InlineLinkSlice,
     on_link_click: Option<ReplyCardWindowAction>,
 }
 
@@ -839,9 +821,9 @@ impl CardSelectableText {
             text,
             styled_text,
             join: CardRunJoin::Tab,
-            code_ranges: Vec::new(),
+            code_ranges: empty_inline_code_ranges(),
             code_bg: None,
-            links: Vec::new(),
+            links: empty_inline_links(),
             on_link_click: None,
         }
     }
@@ -928,7 +910,7 @@ impl Element for CardSelectableText {
         if visible.size.width > Pixels::ZERO && visible.size.height > Pixels::ZERO {
             state.text_bounds.push(visible);
         }
-        for (range, url) in &self.links {
+        for (range, url) in self.links.iter() {
             state.links.push(PaintedInlineLink {
                 bounds,
                 layout: layout.clone(),
@@ -960,7 +942,7 @@ impl Element for CardSelectableText {
         {
             let layout_bounds = layout.bounds();
             let line_height = layout.line_height();
-            for range in &self.code_ranges {
+            for range in self.code_ranges.iter() {
                 if range.is_empty()
                     || range.end > self.text.len()
                     || !self.text.is_char_boundary(range.start)
@@ -1041,7 +1023,7 @@ impl Element for CardSelectableText {
             if let Some(on_link) = self.on_link_click.clone() {
                 let down_hitbox = hitbox.clone();
                 let down_layout = layout.clone();
-                let down_links = self.links.clone();
+                let down_links = Arc::clone(&self.links);
                 let down_painted = active_painted.clone();
                 window.on_mouse_event(move |event: &MouseDownEvent, phase, window, _| {
                     if !phase.bubble()
@@ -1064,7 +1046,7 @@ impl Element for CardSelectableText {
 
                 let up_hitbox = hitbox.clone();
                 let up_layout = layout;
-                let up_links = self.links.clone();
+                let up_links = Arc::clone(&self.links);
                 let up_painted = active_painted;
                 window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
                     if !phase.bubble() || event.button != MouseButton::Left {
@@ -1229,6 +1211,7 @@ impl MarkdownPlugin for ReplyCardMarkdownPlugin {
         };
         let meta = extract_reply_card_fence_meta(code.lang.as_deref(), code.meta.as_deref())?;
         let card = parse_reply_card(meta, &code.value, !self.streaming);
+        prewarm_reply_card_inline_markdown(&card);
         let summary = card.plain_summary();
         let markdown = cx
             .node_source(node)
@@ -1961,6 +1944,9 @@ fn render_reply_card_frame(
                     .when_some(aside, |this, aside| {
                         this.child(
                             div()
+                                .min_w_0()
+                                .max_w(px(220.0))
+                                .truncate()
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
                                 .cursor_text()
@@ -2051,13 +2037,11 @@ fn render_reply_card_frame(
             ReplyCardKind::Chart => render_chart_card(card, &surface_key, md_ctx, cx),
             ReplyCardKind::Quota => render_usage_card(card, md_ctx, cx),
             ReplyCardKind::Status => render_state_list_card(card, md_ctx, cx),
-            ReplyCardKind::Summary => {
-                if card.summary_uses_points_layout() {
-                    render_points_card(card, md_ctx, cx)
-                } else {
-                    render_facts_card(card, md_ctx, cx)
-                }
-            }
+            ReplyCardKind::Summary => match card.summary_layout() {
+                ReplyCardSummaryLayout::Facts => render_facts_card(card, md_ctx, cx),
+                ReplyCardSummaryLayout::Points => render_points_card(card, md_ctx, cx),
+                ReplyCardSummaryLayout::Table => render_data_table(card, &surface_key, md_ctx, cx),
+            },
             ReplyCardKind::Refs => {
                 render_links_card(card, &surface_key, callbacks, &menu_context, md_ctx, cx)
             }
@@ -3168,12 +3152,14 @@ fn render_usage_card(card: &ReplyCard, md_ctx: CardTextRenderCtx<'_>, cx: &App) 
             .child(
                 h_flex()
                     .w_full()
+                    .min_w_0()
                     .items_center()
                     .justify_between()
                     .gap_2()
                     .child(
                         div()
                             .min_w_0()
+                            .flex_1()
                             .truncate()
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
@@ -3183,7 +3169,11 @@ fn render_usage_card(card: &ReplyCard, md_ctx: CardTextRenderCtx<'_>, cx: &App) 
                     )
                     .child(
                         div()
-                            .flex_none()
+                            .min_w_0()
+                            .flex_shrink_1()
+                            .max_w(relative(0.48))
+                            .truncate()
+                            .text_right()
                             .text_xs()
                             .text_color(theme.muted_foreground)
                             .cursor_text()
@@ -3224,9 +3214,12 @@ fn render_state_list_card(card: &ReplyCard, md_ctx: CardTextRenderCtx<'_>, cx: &
         let detail = row.get(2).cloned().unwrap_or_default();
         let state = classify_state_token(state_raw);
         let is_last = idx + 1 == card.rows.len();
+        let stack_badge = should_stack_trailing_cell(state_raw);
+        let badge_color = state_color(state, theme);
 
         h_flex()
             .w_full()
+            .min_w_0()
             .items_start()
             .justify_between()
             .gap_3()
@@ -3240,7 +3233,12 @@ fn render_state_list_card(card: &ReplyCard, md_ctx: CardTextRenderCtx<'_>, cx: &
                     .flex_1()
                     .items_start()
                     .gap_2()
-                    .child(div().pt(px(2.0)).child(render_state_badge_icon(state, cx)))
+                    .child(
+                        div()
+                            .flex_none()
+                            .pt(px(2.0))
+                            .child(render_state_badge_icon(state, cx)),
+                    )
                     .child(
                         v_flex()
                             .min_w_0()
@@ -3258,6 +3256,25 @@ fn render_state_list_card(card: &ReplyCard, md_ctx: CardTextRenderCtx<'_>, cx: &
                                     .cursor_text()
                                     .child(md_ctx.md(&name)),
                             )
+                            .when(!state_raw.is_empty() && stack_badge, |this| {
+                                this.child(
+                                    div()
+                                        .self_start()
+                                        .max_w_full()
+                                        .min_w_0()
+                                        .whitespace_normal()
+                                        .rounded(px(5.0))
+                                        .px_1p5()
+                                        .py(px(1.0))
+                                        .bg(badge_color.opacity(0.12))
+                                        .text_color(badge_color)
+                                        .text_size(px(11.0))
+                                        .line_height(relative(1.35))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .cursor_text()
+                                        .child(md_ctx.md(state_raw)),
+                                )
+                            })
                             .when(!detail.is_empty(), |this| {
                                 this.child(
                                     div()
@@ -3273,17 +3290,20 @@ fn render_state_list_card(card: &ReplyCard, md_ctx: CardTextRenderCtx<'_>, cx: &
                             }),
                     ),
             )
-            .when(!state_raw.is_empty(), |this| {
-                let color = state_color(state, theme);
+            .when(!state_raw.is_empty() && !stack_badge, |this| {
                 this.child(
                     div()
-                        .flex_none()
+                        .min_w_0()
+                        .flex_shrink_1()
+                        .max_w(relative(0.38))
+                        .whitespace_normal()
                         .rounded(px(5.0))
                         .px_1p5()
                         .py(px(1.0))
-                        .bg(color.opacity(0.12))
-                        .text_color(color)
+                        .bg(badge_color.opacity(0.12))
+                        .text_color(badge_color)
                         .text_size(px(11.0))
+                        .line_height(relative(1.35))
                         .font_weight(FontWeight::MEDIUM)
                         .cursor_text()
                         .child(md_ctx.md(state_raw)),
@@ -3291,7 +3311,11 @@ fn render_state_list_card(card: &ReplyCard, md_ctx: CardTextRenderCtx<'_>, cx: &
             })
     });
 
-    v_flex().w_full().children(rows).into_any_element()
+    v_flex()
+        .w_full()
+        .min_w_0()
+        .children(rows)
+        .into_any_element()
 }
 
 fn render_points_card(card: &ReplyCard, md_ctx: CardTextRenderCtx<'_>, cx: &App) -> AnyElement {
@@ -3304,61 +3328,102 @@ fn render_points_card(card: &ReplyCard, md_ctx: CardTextRenderCtx<'_>, cx: &App)
         let why = row.get(1).cloned().unwrap_or_default();
         let figure = row.get(2).cloned().unwrap_or_default();
         let is_last = idx + 1 == card.rows.len();
+        let stack_figure = should_stack_trailing_cell(&figure);
 
-        h_flex()
-            .w_full()
-            .items_start()
-            .justify_between()
-            .gap_3()
-            .py_2()
-            .when(!is_last, |this| {
-                this.border_b_1().border_color(theme.border.opacity(0.45))
-            })
+        let primary = v_flex()
+            .min_w_0()
+            .when(!stack_figure, |this| this.flex_1())
+            .when(stack_figure, |this| this.w_full())
+            .gap_0p5()
             .child(
-                v_flex()
+                div()
+                    .w_full()
                     .min_w_0()
-                    .flex_1()
-                    .gap_0p5()
-                    .child(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .whitespace_normal()
-                            .text_xs()
-                            .line_height(relative(1.45))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.foreground)
-                            .cursor_text()
-                            .child(md_ctx.md(&point)),
-                    )
-                    .when(!why.is_empty(), |this| {
-                        this.child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .whitespace_normal()
-                                .text_xs()
-                                .line_height(relative(1.45))
-                                .text_color(theme.muted_foreground)
-                                .cursor_text()
-                                .child(md_ctx.md(&why)),
-                        )
-                    }),
+                    .whitespace_normal()
+                    .text_xs()
+                    .line_height(relative(1.45))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.foreground)
+                    .cursor_text()
+                    .child(md_ctx.md(&point)),
             )
-            .when(!figure.is_empty(), |this| {
+            .when(!why.is_empty(), |this| {
                 this.child(
                     div()
-                        .flex_none()
+                        .w_full()
+                        .min_w_0()
+                        .whitespace_normal()
                         .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.info)
+                        .line_height(relative(1.45))
+                        .text_color(theme.muted_foreground)
+                        .cursor_text()
+                        .child(md_ctx.md(&why)),
+                )
+            });
+
+        if stack_figure {
+            v_flex()
+                .w_full()
+                .min_w_0()
+                .gap_1()
+                .py_2()
+                .when(!is_last, |this| {
+                    this.border_b_1().border_color(theme.border.opacity(0.45))
+                })
+                .child(primary)
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .mt_0p5()
+                        .pl_2p5()
+                        .border_l_2()
+                        .border_color(theme.info.opacity(0.55))
+                        .whitespace_normal()
+                        .text_xs()
+                        .line_height(relative(1.45))
+                        .text_color(theme.foreground)
                         .cursor_text()
                         .child(md_ctx.md(&figure)),
                 )
-            })
+                .into_any_element()
+        } else {
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .items_start()
+                .justify_between()
+                .gap_3()
+                .py_2()
+                .when(!is_last, |this| {
+                    this.border_b_1().border_color(theme.border.opacity(0.45))
+                })
+                .child(primary)
+                .when(!figure.is_empty(), |this| {
+                    this.child(
+                        div()
+                            .min_w_0()
+                            .flex_shrink_1()
+                            .max_w(relative(0.40))
+                            .whitespace_normal()
+                            .text_right()
+                            .text_xs()
+                            .line_height(relative(1.45))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.info)
+                            .cursor_text()
+                            .child(md_ctx.md(&figure)),
+                    )
+                })
+                .into_any_element()
+        }
     });
 
-    v_flex().w_full().children(rows).into_any_element()
+    v_flex()
+        .w_full()
+        .min_w_0()
+        .children(rows)
+        .into_any_element()
 }
 
 fn render_facts_card(card: &ReplyCard, md_ctx: CardTextRenderCtx<'_>, cx: &App) -> AnyElement {
@@ -3383,6 +3448,8 @@ fn render_facts_card(card: &ReplyCard, md_ctx: CardTextRenderCtx<'_>, cx: &App) 
             .child(
                 div()
                     .w(px(140.0))
+                    .max_w(relative(0.40))
+                    .min_w_0()
                     .flex_none()
                     .overflow_hidden()
                     .whitespace_normal()
@@ -3407,7 +3474,11 @@ fn render_facts_card(card: &ReplyCard, md_ctx: CardTextRenderCtx<'_>, cx: &App) 
             )
     });
 
-    v_flex().w_full().children(rows).into_any_element()
+    v_flex()
+        .w_full()
+        .min_w_0()
+        .children(rows)
+        .into_any_element()
 }
 
 fn render_links_card(
@@ -3432,11 +3503,14 @@ fn render_links_card(
         let click_url = url.clone();
         let row_menu_ctx = menu_context.clone();
         let row_menu_url = url.clone();
+        let stack_state = should_stack_trailing_cell(&state);
+        let state_badge_color = state_color(classify_state_token(&state), theme);
 
         let row_el = h_flex()
             .id(SharedString::from(format!("rc-link:{card_key}:{idx}")))
             .w_full()
-            .items_center()
+            .min_w_0()
+            .items_start()
             .justify_between()
             .gap_3()
             .py_1p5()
@@ -3465,16 +3539,20 @@ fn render_links_card(
                     .gap_0p5()
                     .child(
                         h_flex()
+                            .w_full()
+                            .min_w_0()
                             .items_center()
                             .gap_1p5()
                             .child(
                                 Icon::new(IconName::ExternalLink)
                                     .size(px(12.0))
+                                    .flex_none()
                                     .text_color(theme.link),
                             )
                             .child(
                                 div()
                                     .min_w_0()
+                                    .flex_1()
                                     .truncate()
                                     .text_xs()
                                     .font_weight(FontWeight::MEDIUM)
@@ -3482,9 +3560,28 @@ fn render_links_card(
                                     .child(md_ctx.md(&name)),
                             ),
                     )
+                    .when(!state.is_empty() && stack_state, |this| {
+                        this.child(
+                            div()
+                                .self_start()
+                                .max_w_full()
+                                .min_w_0()
+                                .whitespace_normal()
+                                .rounded(px(5.0))
+                                .px_1p5()
+                                .py(px(1.0))
+                                .bg(state_badge_color.opacity(0.12))
+                                .text_color(state_badge_color)
+                                .text_size(px(11.0))
+                                .line_height(relative(1.35))
+                                .child(md_ctx.md(&state)),
+                        )
+                    })
                     .when(!note.is_empty(), |this| {
                         this.child(
                             div()
+                                .w_full()
+                                .min_w_0()
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
                                 .truncate()
@@ -3492,17 +3589,20 @@ fn render_links_card(
                         )
                     }),
             )
-            .when(!state.is_empty(), |this| {
-                let color = state_color(classify_state_token(&state), theme);
+            .when(!state.is_empty() && !stack_state, |this| {
                 this.child(
                     div()
-                        .flex_none()
+                        .min_w_0()
+                        .flex_shrink_1()
+                        .max_w(relative(0.36))
+                        .whitespace_normal()
                         .rounded(px(5.0))
                         .px_1p5()
                         .py(px(1.0))
-                        .bg(color.opacity(0.12))
-                        .text_color(color)
+                        .bg(state_badge_color.opacity(0.12))
+                        .text_color(state_badge_color)
                         .text_size(px(11.0))
+                        .line_height(relative(1.35))
                         .child(md_ctx.md(&state)),
                 )
             });
@@ -3672,11 +3772,14 @@ fn render_timeline_card(card: &ReplyCard, md_ctx: CardTextRenderCtx<'_>, cx: &Ap
 
         h_flex()
             .w_full()
+            .min_w_0()
             .items_start()
             .gap_3()
             .child(
                 div()
                     .w(px(86.0))
+                    .max_w(relative(0.32))
+                    .min_w_0()
                     .flex_none()
                     .pt(px(2.0))
                     .font_family(theme.mono_font_family.clone())
@@ -3710,7 +3813,11 @@ fn render_timeline_card(card: &ReplyCard, md_ctx: CardTextRenderCtx<'_>, cx: &Ap
                     .gap_0p5()
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
+                            .whitespace_normal()
                             .text_xs()
+                            .line_height(relative(1.45))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.foreground)
                             .cursor_text()
@@ -3719,7 +3826,11 @@ fn render_timeline_card(card: &ReplyCard, md_ctx: CardTextRenderCtx<'_>, cx: &Ap
                     .when(!detail.is_empty(), |this| {
                         this.child(
                             div()
+                                .w_full()
+                                .min_w_0()
+                                .whitespace_normal()
                                 .text_xs()
+                                .line_height(relative(1.45))
                                 .text_color(theme.muted_foreground)
                                 .cursor_text()
                                 .child(md_ctx.md(&detail)),
@@ -3827,11 +3938,16 @@ fn render_code_card(
                     let mark = row.first().cloned().unwrap_or_default();
                     let note = row.get(1).cloned().unwrap_or_default();
                     h_flex()
+                        .w_full()
+                        .min_w_0()
                         .items_start()
                         .gap_2()
                         .child(
                             div()
-                                .flex_none()
+                                .min_w_0()
+                                .flex_shrink_1()
+                                .max_w(relative(0.36))
+                                .whitespace_normal()
                                 .rounded(px(4.0))
                                 .px_1p5()
                                 .py(px(1.0))
@@ -3847,7 +3963,9 @@ fn render_code_card(
                             div()
                                 .min_w_0()
                                 .flex_1()
+                                .whitespace_normal()
                                 .text_xs()
+                                .line_height(relative(1.45))
                                 .text_color(theme.foreground)
                                 .cursor_text()
                                 .child(md_ctx.md(&note)),
@@ -3953,7 +4071,11 @@ fn render_todo_card(
                             .gap_1()
                             .child(
                                 div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .whitespace_normal()
                                     .text_xs()
+                                    .line_height(relative(1.45))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(if ticked {
                                         theme.muted_foreground
@@ -3965,7 +4087,11 @@ fn render_todo_card(
                             .when(!how.is_empty() && command.is_none(), |this| {
                                 this.child(
                                     div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .whitespace_normal()
                                         .text_xs()
+                                        .line_height(relative(1.45))
                                         .text_color(theme.muted_foreground)
                                         .child(md_ctx.md(&how)),
                                 )
@@ -3976,7 +4102,9 @@ fn render_todo_card(
                 let copy_val = cmd.clone();
                 this.child(
                     h_flex()
-                        .flex_none()
+                        .min_w_0()
+                        .flex_shrink_1()
+                        .max_w(relative(0.45))
                         .items_center()
                         .gap_1()
                         .rounded(px(6.0))
@@ -3985,6 +4113,8 @@ fn render_todo_card(
                         .py_0p5()
                         .child(
                             div()
+                                .min_w_0()
+                                .flex_1()
                                 .max_w(px(220.0))
                                 .truncate()
                                 .font_family(theme.mono_font_family.clone())
@@ -4154,11 +4284,13 @@ fn render_choice_card(
         let cb_clone = callbacks.cloned();
         let key_clone = card_key.to_string();
         let reply_text = option.clone();
+        let stack_cost = should_stack_trailing_cell(&cost);
 
         h_flex()
             .id(SharedString::from(format!("rc-choice:{dom_key}:{idx}")))
             .w_full()
-            .items_center()
+            .min_w_0()
+            .items_start()
             .justify_between()
             .gap_3()
             .rounded(px(9.0))
@@ -4245,13 +4377,31 @@ fn render_choice_card(
                                 .text_color(theme.muted_foreground)
                                 .child(md_ctx.md(&why)),
                         )
+                    })
+                    .when(!cost.is_empty() && stack_cost, |this| {
+                        this.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .mt_0p5()
+                                .whitespace_normal()
+                                .text_xs()
+                                .line_height(relative(1.45))
+                                .text_color(theme.muted_foreground)
+                                .child(md_ctx.md(&cost)),
+                        )
                     }),
             )
-            .when(!cost.is_empty(), |this| {
+            .when(!cost.is_empty() && !stack_cost, |this| {
                 this.child(
                     div()
-                        .flex_none()
+                        .min_w_0()
+                        .flex_shrink_1()
+                        .max_w(relative(0.38))
+                        .whitespace_normal()
+                        .text_right()
                         .text_xs()
+                        .line_height(relative(1.45))
                         .text_color(theme.muted_foreground)
                         .child(md_ctx.md(&cost)),
                 )
@@ -4454,49 +4604,115 @@ fn render_form_card(
             let name = row.first().cloned().unwrap_or_default();
             let val = row.get(1).cloned().unwrap_or_default();
             let unit = row.get(2).cloned().unwrap_or_default();
-            h_flex()
-                .w_full()
-                .min_w_0()
-                .items_start()
-                .justify_between()
-                .gap_3()
-                .py_1()
-                .border_b_1()
-                .border_color(theme.border.opacity(0.45))
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex_1()
-                        .whitespace_normal()
-                        .text_xs()
-                        .line_height(relative(1.45))
-                        .text_color(theme.muted_foreground)
-                        .cursor_text()
-                        .child(md_ctx.md(&name)),
-                )
-                .child(
-                    h_flex()
-                        .flex_none()
-                        .items_center()
-                        .gap_1()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.foreground)
-                                .cursor_text()
-                                .child(md_ctx.md(&val)),
-                        )
-                        .when(!unit.is_empty(), |this| {
-                            this.child(
+            let stack_value = should_stack_trailing_pair(&val, &unit);
+
+            if stack_value {
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_0p5()
+                    .py_1p5()
+                    .border_b_1()
+                    .border_color(theme.border.opacity(0.45))
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .text_xs()
+                            .line_height(relative(1.45))
+                            .text_color(theme.muted_foreground)
+                            .cursor_text()
+                            .child(md_ctx.md(&name)),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .flex_wrap()
+                            .items_baseline()
+                            .gap_1()
+                            .child(
                                 div()
+                                    .min_w_0()
+                                    .whitespace_normal()
                                     .text_xs()
-                                    .text_color(theme.muted_foreground)
+                                    .line_height(relative(1.45))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.foreground)
                                     .cursor_text()
-                                    .child(md_ctx.md_space(&unit)),
+                                    .child(md_ctx.md(&val)),
                             )
-                        }),
-                )
+                            .when(!unit.is_empty(), |this| {
+                                this.child(
+                                    div()
+                                        .min_w_0()
+                                        .whitespace_normal()
+                                        .text_xs()
+                                        .line_height(relative(1.45))
+                                        .text_color(theme.muted_foreground)
+                                        .cursor_text()
+                                        .child(md_ctx.md_space(&unit)),
+                                )
+                            }),
+                    )
+                    .into_any_element()
+            } else {
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .items_start()
+                    .justify_between()
+                    .gap_3()
+                    .py_1()
+                    .border_b_1()
+                    .border_color(theme.border.opacity(0.45))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .whitespace_normal()
+                            .text_xs()
+                            .line_height(relative(1.45))
+                            .text_color(theme.muted_foreground)
+                            .cursor_text()
+                            .child(md_ctx.md(&name)),
+                    )
+                    .child(
+                        h_flex()
+                            .min_w_0()
+                            .flex_shrink_1()
+                            .max_w(relative(0.50))
+                            .flex_wrap()
+                            .justify_end()
+                            .items_baseline()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .whitespace_normal()
+                                    .text_xs()
+                                    .line_height(relative(1.45))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.foreground)
+                                    .cursor_text()
+                                    .child(md_ctx.md(&val)),
+                            )
+                            .when(!unit.is_empty(), |this| {
+                                this.child(
+                                    div()
+                                        .min_w_0()
+                                        .whitespace_normal()
+                                        .text_xs()
+                                        .line_height(relative(1.45))
+                                        .text_color(theme.muted_foreground)
+                                        .cursor_text()
+                                        .child(md_ctx.md_space(&unit)),
+                                )
+                            }),
+                    )
+                    .into_any_element()
+            }
         }))
         .when(!already_sent && callbacks.is_some(), |this| {
             this.child(
@@ -4779,9 +4995,11 @@ mod tests {
     use vibex_core::IntelligentUiMode;
 
     use super::{
-        ReplyCardCallbacks, ReplyCardMarkdownPlugin, ReplyCardMenuContext, ReplyCardRowMenuAction,
-        ReplyCardSelectionStore, ReplyCardStore, build_reply_card_context_menu,
-        parse_inline_markdown, render_reply_card_frame,
+        INLINE_MARKDOWN_AST_PARSE_COUNT, INLINE_MARKDOWN_CACHE, InlineMarkdownLruCache,
+        ParsedInlineMarkdown, ReplyCardCallbacks, ReplyCardMarkdownPlugin, ReplyCardMenuContext,
+        ReplyCardRowMenuAction, ReplyCardSelectionStore, ReplyCardStore,
+        build_reply_card_context_menu, parse_inline_markdown, prewarm_reply_card_inline_markdown,
+        render_reply_card_frame,
     };
     use crate::locale::ResolvedLocale;
     use vibex_ui::reply_cards::parse_reply_card;
@@ -5236,6 +5454,105 @@ mod tests {
         );
     }
 
+    #[test]
+    fn inline_markdown_cache_reuses_parsed_ast_and_skips_plain_text() {
+        INLINE_MARKDOWN_CACHE.with(|cache| cache.borrow_mut().clear());
+        INLINE_MARKDOWN_AST_PARSE_COUNT.with(|count| count.set(0));
+
+        // Plain text without inline Markdown syntax bypasses both AST parsing and cache insertion.
+        let plain = parse_inline_markdown("Release 0.12.0 ready with low regression risk");
+        assert_eq!(plain.text, "Release 0.12.0 ready with low regression risk");
+        assert!(plain.spans.is_empty());
+        assert_eq!(
+            INLINE_MARKDOWN_AST_PARSE_COUNT.with(std::cell::Cell::get),
+            0
+        );
+        assert_eq!(INLINE_MARKDOWN_CACHE.with(|cache| cache.borrow().len()), 0);
+
+        // Formatted text parses once and serves subsequent frames from shared Arc slices.
+        let raw =
+            "**Direct hit** in [session/mod.rs](file:///work/session/mod.rs#L5555) (`top_glass`)";
+        let first = parse_inline_markdown(raw);
+        assert_eq!(
+            INLINE_MARKDOWN_AST_PARSE_COUNT.with(std::cell::Cell::get),
+            1
+        );
+        assert_eq!(INLINE_MARKDOWN_CACHE.with(|cache| cache.borrow().len()), 1);
+
+        for _ in 0..8 {
+            let hit = parse_inline_markdown(raw);
+            assert_eq!(hit, first);
+            assert!(Arc::ptr_eq(&hit.spans, &first.spans));
+            assert!(Arc::ptr_eq(&hit.code_ranges, &first.code_ranges));
+            assert!(Arc::ptr_eq(&hit.links, &first.links));
+        }
+        assert_eq!(
+            INLINE_MARKDOWN_AST_PARSE_COUNT.with(std::cell::Cell::get),
+            1
+        );
+    }
+
+    #[test]
+    fn inline_markdown_lru_cache_evicts_least_recently_used_entry() {
+        let mut cache = InlineMarkdownLruCache::new(2);
+        cache.insert("a".to_string(), ParsedInlineMarkdown::plain("a"));
+        cache.insert("b".to_string(), ParsedInlineMarkdown::plain("b"));
+        // Touch "a" so "b" becomes the least recently used entry.
+        assert!(cache.get("a").is_some());
+        cache.insert("c".to_string(), ParsedInlineMarkdown::plain("c"));
+
+        assert_eq!(cache.len(), 2);
+        assert!(cache.get("a").is_some());
+        assert!(cache.get("c").is_some());
+        assert!(cache.get("b").is_none());
+    }
+
+    #[test]
+    fn prewarm_reply_card_inline_markdown_eliminates_render_ast_parses() {
+        INLINE_MARKDOWN_CACHE.with(|cache| cache.borrow_mut().clear());
+        INLINE_MARKDOWN_AST_PARSE_COUNT.with(|count| count.set(0));
+
+        let card = parse_reply_card(
+            Some("survey"),
+            concat!(
+                "title: **Deploy** `0.12.1` Plan\n",
+                "caption: See [release notes](https://example.com/notes)\n",
+                "| *Question* | `Options` |\n",
+                "| --- | --- |\n",
+                "| Target **channel** | `stable` / **canary** |\n",
+            ),
+            true,
+        );
+        prewarm_reply_card_inline_markdown(&card);
+        let parses_after_prewarm = INLINE_MARKDOWN_AST_PARSE_COUNT.with(std::cell::Cell::get);
+        assert!(
+            parses_after_prewarm >= 4,
+            "expected prewarm to parse formatted title, caption, headers, and cells; got {parses_after_prewarm}"
+        );
+
+        // Simulate repeated render / hover / selection-drag frames reading every card field.
+        for _ in 0..5 {
+            let _ = parse_inline_markdown(card.title().unwrap());
+            let _ = parse_inline_markdown(card.caption().unwrap());
+            for header in card.headers.as_ref().unwrap() {
+                let _ = parse_inline_markdown(header);
+            }
+            for row in &card.rows {
+                for cell in row {
+                    let _ = parse_inline_markdown(cell);
+                }
+                for opt in vibex_ui::reply_cards::split_option_list(&row[1]) {
+                    let _ = parse_inline_markdown(&opt);
+                }
+            }
+        }
+        assert_eq!(
+            INLINE_MARKDOWN_AST_PARSE_COUNT.with(std::cell::Cell::get),
+            parses_after_prewarm,
+            "subsequent render frames must perform zero additional inline Markdown AST parses"
+        );
+    }
+
     #[gpui::test]
     fn card_inline_markdown_renders_plain_selection_and_clickable_links(cx: &mut TestAppContext) {
         struct InlineMarkdownCardHost {
@@ -5378,5 +5695,272 @@ mod tests {
                 && full_selected.contains("top_glass"),
             "expected clean stripped cell text, got {full_selected:?}"
         );
+    }
+
+    #[gpui::test]
+    fn long_trailing_cells_never_crush_primary_column_or_overflow_card(cx: &mut TestAppContext) {
+        struct TrailingLayoutHost {
+            callbacks: ReplyCardCallbacks,
+        }
+
+        impl Render for TrailingLayoutHost {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let summary_card = parse_reply_card(
+                    Some("summary"),
+                    concat!(
+                        "title: Release Pre-release Impact\n",
+                        "| Channel | Impact | Mechanism |\n",
+                        "| --- | --- | --- |\n",
+                        "| Desktop >= v0.1.15（含全部 0.2.x） | 基本会阻止 | [source.rs](file:///work/source.rs) 优先探测 `HEAD /releases/latest`，改为 Pre-release 后会重定向回 `v0.2.2`。仅在该请求失败时回退读 `releases.atom` |\n",
+                        "| Startup benchmark | Cold launch | 42 ms |\n",
+                    ),
+                    true,
+                );
+                let status_card = parse_reply_card(
+                    Some("status"),
+                    concat!(
+                        "title: Rollout Checks\n",
+                        "| Item | Status | Detail |\n",
+                        "| --- | --- | --- |\n",
+                        "| Desktop auto updater | Blocked until upstream API stops redirecting HEAD /releases/latest to v0.2.2 | Needs manual tag |\n",
+                    ),
+                    true,
+                );
+                let pick_card = parse_reply_card(
+                    Some("pick"),
+                    concat!(
+                        "title: Rollout Option\n",
+                        "| Option | Rationale | Impact |\n",
+                        "| --- | --- | --- |\n",
+                        "| Keep Pre-release | Safest for mobile users | Blocks Desktop >= v0.1.15 updates while AUR, Nix, and Docker tags stay published |\n",
+                    ),
+                    true,
+                );
+                let params_card = parse_reply_card(
+                    Some("params"),
+                    concat!(
+                        "title: Endpoint Params\n",
+                        "| Param | Value | Unit |\n",
+                        "| --- | --- | --- |\n",
+                        "| Release Feed URL | https://github.com/example/vibex/releases/latest/download/releases.atom | atom |\n",
+                    ),
+                    true,
+                );
+
+                v_flex()
+                    .id("trailing-layout-host")
+                    .debug_selector(|| "trailing-layout-host".into())
+                    .w(px(560.0))
+                    .gap_3()
+                    .p_4()
+                    .child(render_reply_card_frame(
+                        &summary_card,
+                        "card-summary-long-trailing",
+                        false,
+                        false,
+                        ResolvedLocale::ZhCn,
+                        Some(&self.callbacks),
+                        window,
+                        cx,
+                    ))
+                    .child(render_reply_card_frame(
+                        &status_card,
+                        "card-status-long-trailing",
+                        false,
+                        false,
+                        ResolvedLocale::En,
+                        Some(&self.callbacks),
+                        window,
+                        cx,
+                    ))
+                    .child(render_reply_card_frame(
+                        &pick_card,
+                        "card-pick-long-trailing",
+                        false,
+                        false,
+                        ResolvedLocale::En,
+                        Some(&self.callbacks),
+                        window,
+                        cx,
+                    ))
+                    .child(render_reply_card_frame(
+                        &params_card,
+                        "card-params-long-trailing",
+                        false,
+                        false,
+                        ResolvedLocale::En,
+                        Some(&self.callbacks),
+                        window,
+                        cx,
+                    ))
+            }
+        }
+
+        cx.update(gpui_component::init);
+        let selection_store = cx.new(|_| ReplyCardSelectionStore::default());
+        let memory_store = Arc::new(Mutex::new(ReplyCardStore::default()));
+        let recorded = Arc::new(Mutex::new(RecordedActions::default()));
+        let callbacks = make_test_callbacks(&selection_store, memory_store, recorded);
+
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let host = cx.new(|_| TrailingLayoutHost {
+                callbacks: callbacks.clone(),
+            });
+            Root::new(host, window, cx)
+        });
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        let host_bounds = cx
+            .debug_bounds("trailing-layout-host")
+            .expect("host bounds");
+
+        cx.update(|_, cx| {
+            let store = selection_store.read(cx);
+
+            // 1. Summary points card: long col-3 stacks below primary column without squishing it;
+            //    compact col-3 metric stays inline on the right.
+            let summary_state = store
+                .surfaces
+                .get("inline:card-summary-long-trailing")
+                .expect("summary surface")
+                .painted
+                .borrow();
+            let desktop_point = summary_state
+                .runs
+                .iter()
+                .find(|r| r.text().contains("Desktop >= v0.1.15"))
+                .expect("desktop point run")
+                .bounds();
+            let long_mechanism = summary_state
+                .runs
+                .iter()
+                .find(|r| r.text().contains("HEAD /releases/latest"))
+                .expect("long mechanism run")
+                .bounds();
+            let startup_point = summary_state
+                .runs
+                .iter()
+                .find(|r| r.text().contains("Startup benchmark"))
+                .expect("startup point run")
+                .bounds();
+            let short_metric = summary_state
+                .runs
+                .iter()
+                .find(|r| r.text().as_ref() == "42 ms")
+                .expect("short metric run")
+                .bounds();
+
+            assert!(
+                desktop_point.size.width > px(200.0),
+                "primary point must keep full readable width, got {:?}",
+                desktop_point
+            );
+            assert!(
+                desktop_point.size.height < px(48.0),
+                "primary point must not wrap into a vertical column, got {:?}",
+                desktop_point
+            );
+            assert!(
+                long_mechanism.top() >= desktop_point.bottom() - px(1.0),
+                "long 3rd column must stack below primary column: point={desktop_point:?}, mechanism={long_mechanism:?}"
+            );
+            assert!(
+                long_mechanism.right() <= host_bounds.right(),
+                "long 3rd column must stay inside card right edge: mechanism={long_mechanism:?}, host={host_bounds:?}"
+            );
+            assert!(
+                short_metric.top() < startup_point.bottom()
+                    && short_metric.left() > startup_point.left() + px(150.0),
+                "compact metric must stay side-by-side on the right: point={startup_point:?}, metric={short_metric:?}"
+            );
+
+            // 2. Status card: long status text must not crush item title.
+            let status_state = store
+                .surfaces
+                .get("inline:card-status-long-trailing")
+                .expect("status surface")
+                .painted
+                .borrow();
+            let status_title = status_state
+                .runs
+                .iter()
+                .find(|r| r.text().contains("Desktop auto updater"))
+                .expect("status title run")
+                .bounds();
+            let status_badge = status_state
+                .runs
+                .iter()
+                .find(|r| r.text().contains("Blocked until upstream"))
+                .expect("status badge run")
+                .bounds();
+            assert!(
+                status_title.size.width > px(180.0) && status_title.size.height < px(44.0),
+                "status item title must not be squished: {status_title:?}"
+            );
+            assert!(
+                status_badge.right() <= host_bounds.right(),
+                "status badge must stay within card bounds: {status_badge:?}, host={host_bounds:?}"
+            );
+
+            // 3. Pick card: long impact text must not crush option title.
+            let pick_state = store
+                .surfaces
+                .get("inline:card-pick-long-trailing")
+                .expect("pick surface")
+                .painted
+                .borrow();
+            let pick_title = pick_state
+                .runs
+                .iter()
+                .find(|r| r.text().contains("Keep Pre-release"))
+                .expect("pick title run")
+                .bounds();
+            let pick_impact = pick_state
+                .runs
+                .iter()
+                .find(|r| r.text().contains("Blocks Desktop >= v0.1.15"))
+                .expect("pick impact run")
+                .bounds();
+            assert!(
+                pick_title.size.width > px(80.0) && pick_title.size.height < px(40.0),
+                "pick option title must not be squished: {pick_title:?}"
+            );
+            assert!(
+                pick_impact.top() >= pick_title.bottom() - px(1.0)
+                    && pick_impact.right() <= host_bounds.right(),
+                "long pick impact must stack inside card bounds: title={pick_title:?}, impact={pick_impact:?}, host={host_bounds:?}"
+            );
+
+            // 4. Params card: long value must not crush parameter name.
+            let params_state = store
+                .surfaces
+                .get("inline:card-params-long-trailing")
+                .expect("params surface")
+                .painted
+                .borrow();
+            let param_name = params_state
+                .runs
+                .iter()
+                .find(|r| r.text().contains("Release Feed URL"))
+                .expect("param name run")
+                .bounds();
+            let param_val = params_state
+                .runs
+                .iter()
+                .find(|r| r.text().contains("releases.atom"))
+                .expect("param value run")
+                .bounds();
+            assert!(
+                param_name.size.width > px(180.0) && param_name.size.height < px(40.0),
+                "param name must not be squished: {param_name:?}"
+            );
+            assert!(
+                param_val.top() >= param_name.bottom() - px(1.0)
+                    && param_val.right() <= host_bounds.right(),
+                "long param value must stack inside card bounds: name={param_name:?}, val={param_val:?}, host={host_bounds:?}"
+            );
+        });
     }
 }

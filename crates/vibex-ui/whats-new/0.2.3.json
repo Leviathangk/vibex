@@ -1,0 +1,93 @@
+{
+  "schema": 1,
+  "version": "0.2.3",
+  "presentation": "subtle",
+  "items": [
+    {
+      "id": "bot-categories-and-mobile-peer-chat",
+      "kind": "highlight",
+      "surfaces": ["desktop", "mobile"],
+      "title": {
+        "en": "Bot category tabs & Mobile linked Bot chat",
+        "zh-CN": "Bot 顶部分类切换与移动端互联私聊",
+        "zh-TW": "Bot 頂部分類切換與行動端互聯私聊"
+      },
+      "summary": {
+        "en": "Switch between All, Bots, Groups, Cloud, and Linked at the top of the Bot sidebar, and chat directly with linked Bots on Mobile.",
+        "zh-CN": "桌面端与移动端 Bot 侧栏新增顶部分类切换，移动端可直接发现互联 Bot 并发起私聊。",
+        "zh-TW": "桌面端與行動端 Bot 側欄新增頂部分類切換，行動端可直接發現互聯 Bot 並發起私聊。"
+      },
+      "action": {
+        "kind": "open_bot_link",
+        "label": {
+          "en": "Open Bot Link",
+          "zh-CN": "Bot 互联",
+          "zh-TW": "Bot 互聯"
+        }
+      },
+      "requiresHostMinVersion": "0.2.3"
+    },
+    {
+      "id": "reply-cards-markdown-and-selection",
+      "kind": "highlight",
+      "surfaces": ["desktop", "mobile", "tui"],
+      "title": {
+        "en": "Richer formatting & selection in reply cards",
+        "zh-CN": "AI 回复卡片支持富文本与划词菜单",
+        "zh-TW": "AI 回覆卡片支援富文本與選取選單"
+      },
+      "summary": {
+        "en": "AI reply cards now format bold, italics, code, and clickable links across Desktop, Mobile, and TUI, with text selection on Desktop.",
+        "zh-CN": "桌面端、移动端与 TUI 的回复卡片统一支持加粗、代码与可点击链接，桌面端支持划词复制与右键菜单。",
+        "zh-TW": "桌面端、行動端與 TUI 的回覆卡片統一支援粗體、程式碼與可點擊連結，桌面端支援選取複製與右鍵選單。"
+      }
+    },
+    {
+      "id": "frosted-glass-and-smooth-motion",
+      "kind": "highlight",
+      "surfaces": ["desktop"],
+      "title": {
+        "en": "Cleaner frosted glass & smoother scrolling",
+        "zh-CN": "更通透的磨砂视觉与顺滑滚动体验",
+        "zh-TW": "更通透的毛玻璃視覺與順滑捲動體驗"
+      },
+      "summary": {
+        "en": "Crisper frosted menus, refined wallpaper contrast, smoother mouse-wheel scrolling, and seamless side-panel animations.",
+        "zh-CN": "磨砂菜单与弹层更清晰易读，优化深浅壁纸层次，新增更顺滑的鼠标滚轮滚动与侧栏收展动画。",
+        "zh-TW": "毛玻璃選單與彈層更清晰易讀，最佳化深淺桌布層次，新增更順滑的滑鼠滾輪捲動與側欄收展動畫。"
+      },
+      "action": {
+        "kind": "open_settings_section",
+        "section": "appearance",
+        "label": {
+          "en": "Appearance",
+          "zh-CN": "外观设置",
+          "zh-TW": "外觀設定"
+        }
+      }
+    },
+    {
+      "id": "faster-app-and-chinese-mcp-search",
+      "kind": "highlight",
+      "surfaces": ["desktop", "mobile", "tui"],
+      "title": {
+        "en": "Faster startup, iOS approval actions & Chinese MCP search",
+        "zh-CN": "更快启动、iOS 快捷审批与中文 MCP 搜索",
+        "zh-TW": "更快啟動、iOS 快捷審批與中文 MCP 搜尋"
+      },
+      "summary": {
+        "en": "Quicker startup, lower idle usage, smaller Windows installers, Allow/Deny actions on iOS notifications, and Chinese MCP Marketplace search.",
+        "zh-CN": "启动与日常操作更流畅、后台更省资源、Windows 安装包更小，支持 iOS 通知快捷审批与中文 MCP 搜索。",
+        "zh-TW": "啟動與日常操作更流暢、背景更省資源、Windows 安裝包更小，支援 iOS 通知快捷審批與中文 MCP 搜尋。"
+      },
+      "action": {
+        "kind": "open_release_notes",
+        "label": {
+          "en": "Release notes",
+          "zh-CN": "查看完整日志",
+          "zh-TW": "檢視完整日誌"
+        }
+      }
+    }
+  ]
+}
