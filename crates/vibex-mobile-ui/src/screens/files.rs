@@ -57,10 +57,17 @@ pub enum FileGlyph {
     Style,
     Image,
     Data,
+    Excel,
+    Word,
+    PowerPoint,
     Archive,
 }
 
 impl FileGlyph {
+    fn is_polychrome(self) -> bool {
+        matches!(self, Self::Excel | Self::Word | Self::PowerPoint)
+    }
+
     fn icon(self) -> ImageSrc {
         match self {
             Self::Text => icon!("file-text"),
@@ -71,6 +78,9 @@ impl FileGlyph {
             Self::Style => icon!("hash"),
             Self::Image => icon!("image"),
             Self::Data => icon!("braces"),
+            Self::Excel => crate::ui::inline_token::FileIconKind::Excel.icon(),
+            Self::Word => crate::ui::inline_token::FileIconKind::Word.icon(),
+            Self::PowerPoint => crate::ui::inline_token::FileIconKind::PowerPoint.icon(),
             Self::Archive => icon!("package"),
         }
     }
@@ -104,11 +114,165 @@ pub struct FilePreview {
     pub line: Option<u32>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Pointer-identity wrapper around [`vibex_office_ui::OfficeBridge`] so
+/// [`FilePreview`] preserves `Clone + Debug + PartialEq + Eq`.
+#[derive(Clone)]
+pub struct MobileOfficeBridgeSlot(pub std::sync::Arc<vibex_office_ui::OfficeBridge>);
+
+impl std::fmt::Debug for MobileOfficeBridgeSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("MobileOfficeBridgeSlot")
+            .field(&std::sync::Arc::as_ptr(&self.0))
+            .finish()
+    }
+}
+
+impl PartialEq for MobileOfficeBridgeSlot {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for MobileOfficeBridgeSlot {}
+
+/// Pointer-identity wrapper around [`crate::pdf_viewer::MobilePdfBridge`] so
+/// [`FilePreview`] preserves `Clone + Debug + PartialEq + Eq`.
+#[derive(Clone)]
+pub struct MobilePdfBridgeSlot(pub std::sync::Arc<crate::pdf_viewer::MobilePdfBridge>);
+
+impl std::fmt::Debug for MobilePdfBridgeSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("MobilePdfBridgeSlot")
+            .field(&std::sync::Arc::as_ptr(&self.0))
+            .finish()
+    }
+}
+
+impl PartialEq for MobilePdfBridgeSlot {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for MobilePdfBridgeSlot {}
+
+/// Pointer-identity wrapper around [`vibex_data_ui::DataBridge`] so
+/// [`FilePreview`] preserves `Clone + Debug + PartialEq + Eq`.
+#[derive(Clone)]
+pub struct MobileDataBridgeSlot(pub std::sync::Arc<vibex_data_ui::DataBridge>);
+
+impl std::fmt::Debug for MobileDataBridgeSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("MobileDataBridgeSlot")
+            .field(&std::sync::Arc::as_ptr(&self.0))
+            .finish()
+    }
+}
+
+impl PartialEq for MobileDataBridgeSlot {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for MobileDataBridgeSlot {}
+
+/// Pointer-identity wrapper around [`vibex_archive_ui::ArchiveBridge`] so
+/// [`FilePreview`] preserves `Clone + Debug + PartialEq + Eq`.
+#[derive(Clone)]
+pub struct MobileArchiveBridgeSlot(pub std::sync::Arc<vibex_archive_ui::ArchiveBridge>);
+
+impl std::fmt::Debug for MobileArchiveBridgeSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("MobileArchiveBridgeSlot")
+            .field(&std::sync::Arc::as_ptr(&self.0))
+            .finish()
+    }
+}
+
+impl PartialEq for MobileArchiveBridgeSlot {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for MobileArchiveBridgeSlot {}
+
+/// Pointer-identity wrapper around [`vibex_media_ui::MediaBridge`] so
+/// [`FilePreview`] preserves `Clone + Debug + PartialEq + Eq`.
+#[derive(Clone)]
+pub struct MobileMediaBridgeSlot(pub std::sync::Arc<vibex_media_ui::MediaBridge>);
+
+impl std::fmt::Debug for MobileMediaBridgeSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("MobileMediaBridgeSlot")
+            .field(&std::sync::Arc::as_ptr(&self.0))
+            .finish()
+    }
+}
+
+impl PartialEq for MobileMediaBridgeSlot {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for MobileMediaBridgeSlot {}
+
+/// Pointer-identity wrapper around [`vibex_inspect_ui::HexBridge`] so
+/// [`FilePreview`] preserves `Clone + Debug + PartialEq + Eq`.
+#[derive(Clone)]
+pub struct MobileHexBridgeSlot(pub std::sync::Arc<vibex_inspect_ui::HexBridge>);
+
+impl std::fmt::Debug for MobileHexBridgeSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("MobileHexBridgeSlot")
+            .field(&std::sync::Arc::as_ptr(&self.0))
+            .finish()
+    }
+}
+
+impl PartialEq for MobileHexBridgeSlot {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for MobileHexBridgeSlot {}
+
+/// Pointer-identity wrapper around [`vibex_inspect_ui::LogStreamBridge`] so
+/// [`FilePreview`] preserves `Clone + Debug + PartialEq + Eq`.
+#[derive(Clone)]
+pub struct MobileLogStreamBridgeSlot(pub std::sync::Arc<vibex_inspect_ui::LogStreamBridge>);
+
+impl std::fmt::Debug for MobileLogStreamBridgeSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("MobileLogStreamBridgeSlot")
+            .field(&std::sync::Arc::as_ptr(&self.0))
+            .finish()
+    }
+}
+
+impl PartialEq for MobileLogStreamBridgeSlot {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for MobileLogStreamBridgeSlot {}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FilePreviewKindView {
     Text,
     Markdown,
     Image,
+    Office(MobileOfficeBridgeSlot),
+    Pdf(MobilePdfBridgeSlot),
+    Data(MobileDataBridgeSlot),
+    Archive(MobileArchiveBridgeSlot),
+    Media(MobileMediaBridgeSlot),
+    Hex(MobileHexBridgeSlot),
+    LogStream(MobileLogStreamBridgeSlot),
     Binary,
 }
 
@@ -599,13 +763,20 @@ fn file_row(
                     },
                 )),
         )
-        .child(
+        .child(if !directory && row.icon.is_polychrome() {
+            image(icon)
+                .size(px(theme::ICON_SM))
+                .flex_shrink_0()
+                .opacity(if ignored { 0.35 } else { 1.0 })
+                .into_element()
+        } else {
             svg(icon)
                 .size(px(theme::ICON_SM))
                 .flex_shrink_0()
                 .text_color(color)
-                .opacity(if ignored { 0.35 } else { 1.0 }),
-        )
+                .opacity(if ignored { 0.35 } else { 1.0 })
+                .into_element()
+        })
         .child(
             text(row.name)
                 .flex_1()
@@ -1154,6 +1325,62 @@ fn file_viewer(
                             .h_full()
                             .object_fit(nsh_core::ResizeMode::Contain),
                     )
+                    .into_element(),
+                FilePreviewKindView::Office(slot) => view()
+                    .flex_1()
+                    .w_full()
+                    .min_h(px(0.0))
+                    .child(vibex_office_ui::render_office_workbench_with_bridge(
+                        std::sync::Arc::clone(&slot.0),
+                    ))
+                    .into_element(),
+                FilePreviewKindView::Pdf(slot) => view()
+                    .flex_1()
+                    .w_full()
+                    .min_h(px(0.0))
+                    .child(crate::pdf_viewer::render_mobile_pdf_viewer(
+                        std::sync::Arc::clone(&slot.0),
+                    ))
+                    .into_element(),
+                FilePreviewKindView::Data(slot) => view()
+                    .flex_1()
+                    .w_full()
+                    .min_h(px(0.0))
+                    .child(vibex_data_ui::render_data_workbench_with_bridge(
+                        std::sync::Arc::clone(&slot.0),
+                    ))
+                    .into_element(),
+                FilePreviewKindView::Archive(slot) => view()
+                    .flex_1()
+                    .w_full()
+                    .min_h(px(0.0))
+                    .child(vibex_archive_ui::render_archive_workbench_with_bridge(
+                        std::sync::Arc::clone(&slot.0),
+                    ))
+                    .into_element(),
+                FilePreviewKindView::Media(slot) => view()
+                    .flex_1()
+                    .w_full()
+                    .min_h(px(0.0))
+                    .child(vibex_media_ui::render_media_workbench_with_bridge(
+                        std::sync::Arc::clone(&slot.0),
+                    ))
+                    .into_element(),
+                FilePreviewKindView::Hex(slot) => view()
+                    .flex_1()
+                    .w_full()
+                    .min_h(px(0.0))
+                    .child(vibex_inspect_ui::render_hex_workbench_with_bridge(
+                        std::sync::Arc::clone(&slot.0),
+                    ))
+                    .into_element(),
+                FilePreviewKindView::LogStream(slot) => view()
+                    .flex_1()
+                    .w_full()
+                    .min_h(px(0.0))
+                    .child(vibex_inspect_ui::render_log_stream_workbench_with_bridge(
+                        std::sync::Arc::clone(&slot.0),
+                    ))
                     .into_element(),
                 FilePreviewKindView::Binary => surface::empty_state(
                     icon!("file-text"),

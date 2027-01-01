@@ -24,7 +24,8 @@ use vibex_core::{
     BrowserActionRecord, BrowserAvailability, BrowserSession, BrowserSessionId,
     BrowserSessionSnapshot, BrowserTab, BrowserTabId, CancelAgentSessionRuntimeSwitchRequest,
     ContinueAgentTurnRequest, CreateAgentSessionRequest, DiagnosticExportOutcome,
-    DiagnosticExportPayload, DismissUiSurfaceRequest, FetchTimelineRequest, FileMutationRequest,
+    DiagnosticExportPayload, DismissUiSurfaceRequest, FetchTimelineRequest, FileHexSliceRequest,
+    FileHexSliceResponse, FileLinesWindowRequest, FileLinesWindowResponse, FileMutationRequest,
     FileReadRequest, FileReadResponse, FileSearchRequest, FileSearchResult, FileTreeEntry,
     FileTreeRequest, FileWriteRequest, GitBranchListResponse, GitCommitDetail,
     GitCommitDetailRequest, GitCommitRequest, GitCommitResult, GitDiffRequest, GitDiffResponse,
@@ -386,6 +387,20 @@ impl FileBackend for DisconnectedBackend {
     }
 
     fn read_file(&self, _request: FileReadRequest) -> BackendFuture<'_, FileReadResponse> {
+        disconnected_future!()
+    }
+
+    fn read_file_hex_slice(
+        &self,
+        _request: FileHexSliceRequest,
+    ) -> BackendFuture<'_, FileHexSliceResponse> {
+        disconnected_future!()
+    }
+
+    fn read_file_lines_window(
+        &self,
+        _request: FileLinesWindowRequest,
+    ) -> BackendFuture<'_, FileLinesWindowResponse> {
         disconnected_future!()
     }
 
@@ -3398,6 +3413,273 @@ impl crate::PhoneBackend for DisconnectedBackend {
 impl crate::ComputerBackend for DisconnectedBackend {
     fn computer_availability(&self) -> BackendFuture<'_, vibex_core::ComputerAvailability> {
         disconnected_future!()
+    }
+}
+
+impl crate::PdfBackend for DisconnectedBackend {
+    fn open_pdf_session(
+        &self,
+        _req: vibex_core::OpenPdfSessionRequest,
+    ) -> BackendFuture<'_, vibex_core::PdfDocumentSnapshot> {
+        disconnected_future!()
+    }
+
+    fn render_pdf_page(
+        &self,
+        _req: vibex_core::RenderPdfPageRequest,
+    ) -> BackendFuture<'_, vibex_core::PdfRenderedPage> {
+        disconnected_future!()
+    }
+
+    fn close_pdf_session(&self, _session_id: vibex_core::PdfSessionId) -> BackendFuture<'_, ()> {
+        disconnected_future!()
+    }
+}
+
+impl crate::DataBackend for DisconnectedBackend {
+    fn open_data_session(
+        &self,
+        _req: vibex_core::OpenDataSessionRequest,
+    ) -> BackendFuture<'_, vibex_core::DataDocumentSnapshot> {
+        disconnected_future!()
+    }
+
+    fn read_data_viewport(
+        &self,
+        _req: vibex_core::ReadDataViewportRequest,
+    ) -> BackendFuture<'_, vibex_core::DataViewport> {
+        disconnected_future!()
+    }
+
+    fn execute_data_sql(
+        &self,
+        _req: vibex_core::ExecuteDataSqlRequest,
+    ) -> BackendFuture<'_, vibex_core::DataSqlQueryResult> {
+        disconnected_future!()
+    }
+
+    fn update_data_cells(
+        &self,
+        _req: vibex_core::UpdateDataCellsRequest,
+    ) -> BackendFuture<'_, vibex_core::DataDocumentSnapshot> {
+        disconnected_future!()
+    }
+
+    fn save_data_document(
+        &self,
+        _req: vibex_core::SaveDataDocumentRequest,
+    ) -> BackendFuture<'_, vibex_core::DataDocumentSnapshot> {
+        disconnected_future!()
+    }
+
+    fn export_data_csv(
+        &self,
+        _req: vibex_core::ExportDataCsvRequest,
+    ) -> BackendFuture<'_, vibex_core::DataCsvExport> {
+        disconnected_future!()
+    }
+
+    fn close_data_session(&self, _session_id: vibex_core::DataSessionId) -> BackendFuture<'_, ()> {
+        disconnected_future!()
+    }
+}
+
+impl crate::ArchiveBackend for DisconnectedBackend {
+    fn open_archive_session(
+        &self,
+        _req: vibex_core::OpenArchiveSessionRequest,
+    ) -> BackendFuture<'_, vibex_core::ArchiveDocumentSnapshot> {
+        disconnected_future!()
+    }
+
+    fn read_archive_entry(
+        &self,
+        _req: vibex_core::ReadArchiveEntryRequest,
+    ) -> BackendFuture<'_, vibex_core::ArchiveEntryPreview> {
+        disconnected_future!()
+    }
+
+    fn extract_archive(
+        &self,
+        _req: vibex_core::ExtractArchiveRequest,
+    ) -> BackendFuture<'_, vibex_core::ExtractArchiveResult> {
+        disconnected_future!()
+    }
+
+    fn close_archive_session(
+        &self,
+        _session_id: vibex_core::ArchiveSessionId,
+    ) -> BackendFuture<'_, ()> {
+        disconnected_future!()
+    }
+}
+
+impl crate::MediaBackend for DisconnectedBackend {
+    fn open_media_session(
+        &self,
+        _req: vibex_core::OpenMediaSessionRequest,
+    ) -> BackendFuture<'_, vibex_core::MediaDocumentSnapshot> {
+        disconnected_future!()
+    }
+
+    fn read_media_range(
+        &self,
+        _req: vibex_core::ReadMediaRangeRequest,
+    ) -> BackendFuture<'_, vibex_core::MediaRangeChunk> {
+        disconnected_future!()
+    }
+
+    fn close_media_session(
+        &self,
+        _session_id: vibex_core::MediaSessionId,
+    ) -> BackendFuture<'_, ()> {
+        disconnected_future!()
+    }
+}
+
+impl crate::OfficeBackend for DisconnectedBackend {
+    fn open_office_session(
+        &self,
+        _req: vibex_core::OpenOfficeSessionRequest,
+    ) -> BackendFuture<'_, vibex_core::OfficeDocumentSnapshot> {
+        disconnected_future!()
+    }
+
+    fn get_office_session(
+        &self,
+        _session_id: vibex_core::OfficeSessionId,
+    ) -> BackendFuture<'_, vibex_core::OfficeDocumentSnapshot> {
+        disconnected_future!()
+    }
+
+    fn create_office_document(
+        &self,
+        _req: vibex_core::CreateOfficeDocumentRequest,
+    ) -> BackendFuture<'_, vibex_core::OfficeDocumentSnapshot> {
+        disconnected_future!()
+    }
+
+    fn unlock_office_template(
+        &self,
+        _req: MutationRequest<vibex_core::UnlockOfficeTemplateRequest>,
+    ) -> BackendFuture<'_, vibex_core::OfficeDocumentSnapshot> {
+        disconnected_future!()
+    }
+
+    fn close_office_session(
+        &self,
+        _session_id: vibex_core::OfficeSessionId,
+    ) -> BackendFuture<'_, ()> {
+        disconnected_future!()
+    }
+
+    fn read_office_outline(
+        &self,
+        _req: vibex_core::ReadOfficeOutlineRequest,
+    ) -> BackendFuture<'_, vibex_core::OfficeOutlinePage> {
+        disconnected_future!()
+    }
+
+    fn read_office_content(
+        &self,
+        _req: vibex_core::OfficeReadContentRequest,
+    ) -> BackendFuture<'_, vibex_core::OfficeReadContentResponse> {
+        disconnected_future!()
+    }
+
+    fn read_xlsx_viewport(
+        &self,
+        _req: vibex_core::ReadXlsxViewportRequest,
+    ) -> BackendFuture<'_, vibex_core::OfficeSheetViewport> {
+        disconnected_future!()
+    }
+
+    fn render_office_page(
+        &self,
+        _req: vibex_core::RenderOfficePageRequest,
+    ) -> BackendFuture<'_, vibex_core::OfficeRenderedImage> {
+        disconnected_future!()
+    }
+
+    fn read_office_metafile(
+        &self,
+        _req: vibex_core::ReadOfficeMetafileRequest,
+    ) -> BackendFuture<'_, vibex_core::OfficeMetafilePayload> {
+        disconnected_future!()
+    }
+
+    fn render_office_proposal_diff(
+        &self,
+        _req: vibex_core::RenderOfficeProposalDiffRequest,
+    ) -> BackendFuture<'_, vibex_core::OfficeProposalDiffRender> {
+        disconnected_future!()
+    }
+
+    fn diff_office_git_file(
+        &self,
+        _req: vibex_core::DiffOfficeGitFileRequest,
+    ) -> BackendFuture<'_, vibex_core::OfficeGitDiffSummary> {
+        disconnected_future!()
+    }
+
+    fn search_office_document(
+        &self,
+        _req: vibex_core::SearchOfficeDocumentRequest,
+    ) -> BackendFuture<'_, vibex_core::OfficeSearchPage> {
+        disconnected_future!()
+    }
+
+    fn verify_office_session(
+        &self,
+        _session_id: vibex_core::OfficeSessionId,
+    ) -> BackendFuture<'_, vibex_core::OfficeVerifyReport> {
+        disconnected_future!()
+    }
+
+    fn apply_office_edits(
+        &self,
+        _req: MutationRequest<vibex_core::ApplyOfficeEditsRequest>,
+    ) -> BackendFuture<'_, vibex_core::OfficeEditOutcome> {
+        disconnected_future!()
+    }
+
+    fn propose_office_edits(
+        &self,
+        _req: MutationRequest<vibex_core::ProposeOfficeEditsRequest>,
+    ) -> BackendFuture<'_, vibex_core::OfficeProposalSummary> {
+        disconnected_future!()
+    }
+
+    fn decide_office_proposal(
+        &self,
+        _req: MutationRequest<vibex_core::DecideOfficeProposalRequest>,
+    ) -> BackendFuture<'_, vibex_core::OfficeDocumentSnapshot> {
+        disconnected_future!()
+    }
+
+    fn step_office_history(
+        &self,
+        _req: MutationRequest<vibex_core::StepOfficeHistoryRequest>,
+    ) -> BackendFuture<'_, vibex_core::OfficeDocumentSnapshot> {
+        disconnected_future!()
+    }
+
+    fn save_office_document(
+        &self,
+        _req: MutationRequest<vibex_core::SaveOfficeDocumentRequest>,
+    ) -> BackendFuture<'_, vibex_core::OfficeSaveReceipt> {
+        disconnected_future!()
+    }
+
+    fn export_office_artifact(
+        &self,
+        _req: vibex_core::ExportOfficeArtifactRequest,
+    ) -> BackendFuture<'_, vibex_core::OfficeExportReceipt> {
+        disconnected_future!()
+    }
+
+    fn subscribe_office_updates(&self) -> BackendResult<Box<dyn crate::OfficeUpdateSubscription>> {
+        Err(Self::error())
     }
 }
 

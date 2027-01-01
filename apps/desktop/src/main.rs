@@ -233,6 +233,14 @@ fn run(raw_arguments: Vec<String>) {
         }
         return;
     }
+    #[cfg(target_os = "linux")]
+    if arguments.len() == 1 && arguments[0] == vibex_desktop::media_player::MEDIA_GST_HELPER_ARG {
+        if let Err(error) = vibex_desktop::media_player::run_linux_media_gst_helper_stdio() {
+            eprintln!("Linux GStreamer media helper failed: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if arguments.first().map(String::as_str) == Some("--forge-git-credential") {
         if let Err(error) = run_forge_git_credential_helper(&arguments[1..]) {
             eprintln!("Forge git credential helper failed: {error}");
@@ -260,6 +268,16 @@ fn run(raw_arguments: Vec<String>) {
     if arguments.len() == 1 && arguments[0] == "--browser-mcp" {
         if let Err(error) = run_browser_mcp_stdio() {
             eprintln!("Browser MCP sidecar failed: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if let Some(code) = vibex_office::try_run_office_worker_from_env_args() {
+        std::process::exit(code);
+    }
+    if arguments.len() == 1 && arguments[0] == "--office-mcp" {
+        if let Err(error) = vibex_office::run_office_mcp_stdio() {
+            eprintln!("Office MCP sidecar failed: {error}");
             std::process::exit(1);
         }
         return;

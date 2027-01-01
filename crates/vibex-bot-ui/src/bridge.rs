@@ -639,6 +639,9 @@ pub enum BotStageModality {
     Browser,
     Computer,
     Phone,
+    /// Generalized document & rich file stage (Office, PDF, Data Table, Archive,
+    /// Media, Hex Binary, Large Log Stream).
+    Document,
 }
 
 /// Urgency/attention level for an active Bot device control session.

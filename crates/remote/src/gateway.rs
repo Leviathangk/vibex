@@ -4318,12 +4318,67 @@ fn build_gateway_router(state: GatewayState) -> Router {
         )
         .route("/api/v2/ws-ticket", post(issue_ws_ticket))
         .route("/ws/v2", get(ws_v2))
+        .route(
+            "/api/v2/media/{token}/{filename}",
+            get(gateway_media_stream_get).head(gateway_media_stream_head),
+        )
+        .route(
+            "/api/v2/media/{token}",
+            get(gateway_media_stream_bare_get).head(gateway_media_stream_bare_head),
+        )
         .with_state(state.clone())
         .merge(lan_pairing);
     v2.merge(legacy).layer(middleware::from_fn_with_state(
         state.clone(),
         security_perimeter,
     ))
+}
+
+async fn gateway_media_stream_get(
+    State(state): State<GatewayState>,
+    axum::extract::Path((token, _filename)): axum::extract::Path<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    serve_gateway_media_token(&state, &token, Method::GET, &headers).await
+}
+
+async fn gateway_media_stream_head(
+    State(state): State<GatewayState>,
+    axum::extract::Path((token, _filename)): axum::extract::Path<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    serve_gateway_media_token(&state, &token, Method::HEAD, &headers).await
+}
+
+async fn gateway_media_stream_bare_get(
+    State(state): State<GatewayState>,
+    axum::extract::Path(token): axum::extract::Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    serve_gateway_media_token(&state, &token, Method::GET, &headers).await
+}
+
+async fn gateway_media_stream_bare_head(
+    State(state): State<GatewayState>,
+    axum::extract::Path(token): axum::extract::Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    serve_gateway_media_token(&state, &token, Method::HEAD, &headers).await
+}
+
+async fn serve_gateway_media_token(
+    state: &GatewayState,
+    token: &str,
+    method: Method,
+    headers: &HeaderMap,
+) -> Response {
+    let Some(source) = state.dispatcher.media_source() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Some(target) = source.resolve_stream_target(token) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    vibex_media_engine::http_range::build_media_range_response(method, headers, target).await
 }
 
 fn build_zero_config_router(state: GatewayState) -> Router {
@@ -8162,9 +8217,7 @@ async fn process_rpc_inner(
     let requires_idempotency = request
         .payload
         .as_ref()
-        .and_then(|payload| payload.get("type"))
-        .and_then(|kind| kind.as_str())
-        .is_some_and(mutation_requires_idempotency);
+        .is_some_and(payload_requires_idempotency);
     let event_domain = requires_idempotency
         .then(|| mutation_event_domain(operation))
         .flatten();
@@ -9049,6 +9102,31 @@ fn operation_from_wire(operation: &str) -> Option<RemoteOperationKind> {
         "automation" => Some(RemoteOperationKind::Automation),
         _ => None,
     }
+}
+
+fn payload_requires_idempotency(payload: &serde_json::Value) -> bool {
+    let Some(kind) = payload.get("type").and_then(serde_json::Value::as_str) else {
+        return false;
+    };
+    if kind == "office_rpc" {
+        return payload
+            .get("data")
+            .and_then(|data| data.get("action"))
+            .and_then(|action| action.get("kind"))
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|action_kind| {
+                matches!(
+                    action_kind,
+                    "unlock_template"
+                        | "apply_edits"
+                        | "propose_edits"
+                        | "decide_proposal"
+                        | "step_history"
+                        | "save_document"
+                )
+            });
+    }
+    mutation_requires_idempotency(kind)
 }
 
 fn mutation_requires_idempotency(kind: &str) -> bool {
@@ -10124,6 +10202,9 @@ fn gateway_features(state: &GatewayState) -> Vec<String> {
     if state.dispatcher.has_computer_source() {
         features.push("computer_use".to_string());
         features.push("computer_frames".to_string());
+    }
+    if state.dispatcher.has_office_source() {
+        features.push("office".to_string());
     }
     features
 }
@@ -18793,5 +18874,70 @@ mod tests {
             should_audit_streaming_terminal_input(&dev_b, &term_1),
             "a different device on the same terminal must track its own audit window"
         );
+    }
+
+    #[test]
+    fn office_rpc_mutations_require_idempotency_while_reads_do_not() {
+        let auth = RemoteAuthProof {
+            device_id: vibex_core::DeviceId::new(),
+            auth_token: "token".to_string(),
+        };
+        let wrap = |action: vibex_core::RemoteOfficeAction| {
+            serde_json::to_value(vibex_core::RemoteWorkbenchRequest::OfficeRpc(
+                vibex_core::RemoteOfficeRpcRequest {
+                    auth: auth.clone(),
+                    action,
+                },
+            ))
+            .expect("serialize office_rpc")
+        };
+
+        let open_payload = wrap(vibex_core::RemoteOfficeAction::OpenSession(
+            vibex_core::OpenOfficeSessionRequest {
+                workspace_id: None,
+                path: "docs/report.docx".to_string(),
+                instantiate_from_template: false,
+            },
+        ));
+        let outline_payload = wrap(vibex_core::RemoteOfficeAction::ReadOutline(
+            vibex_core::ReadOfficeOutlineRequest {
+                session_id: vibex_core::OfficeSessionId::new(),
+                cursor: 0,
+                limit: 50,
+            },
+        ));
+        let apply_payload = wrap(vibex_core::RemoteOfficeAction::ApplyEdits(
+            vibex_core::ApplyOfficeEditsRequest {
+                session_id: vibex_core::OfficeSessionId::new(),
+                edit: vibex_core::OfficeEditRequest {
+                    expect_version: "v1".to_string(),
+                    operations: Vec::new(),
+                },
+            },
+        ));
+        let propose_payload = wrap(vibex_core::RemoteOfficeAction::ProposeEdits(
+            vibex_core::ProposeOfficeEditsRequest {
+                session_id: vibex_core::OfficeSessionId::new(),
+                author: "Agent".to_string(),
+                note: None,
+                edit: vibex_core::OfficeEditRequest {
+                    expect_version: "v1".to_string(),
+                    operations: Vec::new(),
+                },
+            },
+        ));
+        let save_payload = wrap(vibex_core::RemoteOfficeAction::SaveDocument(
+            vibex_core::SaveOfficeDocumentRequest {
+                session_id: vibex_core::OfficeSessionId::new(),
+                target_path: None,
+                expected_fs_revision: Some("fsrev_1".to_string()),
+            },
+        ));
+
+        assert!(!payload_requires_idempotency(&open_payload));
+        assert!(!payload_requires_idempotency(&outline_payload));
+        assert!(payload_requires_idempotency(&apply_payload));
+        assert!(payload_requires_idempotency(&propose_payload));
+        assert!(payload_requires_idempotency(&save_payload));
     }
 }

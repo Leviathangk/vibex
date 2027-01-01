@@ -5680,7 +5680,7 @@ impl SessionService {
             BackendProjection::Files => {
                 self.invalidate_file_caches(None);
                 if self.files_open.get_untracked() {
-                    self.load_tree(String::new());
+                    self.refresh_file_tree();
                 }
             }
             BackendProjection::Git => {
@@ -5966,7 +5966,7 @@ impl SessionService {
                 entry.runtime_stale = true;
             }
             if self.files_open.get_untracked() {
-                self.load_tree(String::new());
+                self.refresh_file_tree();
             }
             if self.git_open.get_untracked() {
                 self.refresh_git();
@@ -18324,15 +18324,17 @@ impl SessionService {
         self.files_preview.set(None);
         self.files_error.set(None);
         let root_loaded = self.file_tree.borrow().load_state("") == FileTreeLoadState::Loaded;
-        if !root_loaded || self.files_tree_stale.get() {
+        if !root_loaded {
             self.load_tree(String::new());
+        } else if self.files_tree_stale.get() {
+            self.refresh_file_tree();
         }
     }
 
     fn force_refresh_files(&self) {
         let ws = self.files_workspace.borrow().clone();
         self.invalidate_file_caches(ws.as_ref());
-        self.load_tree(String::new());
+        self.refresh_file_tree();
     }
 
     fn search_files(&self, query: &str, options: SearchOptions) {
@@ -18427,6 +18429,7 @@ impl SessionService {
             if !expanding {
                 Vec::new()
             } else {
+                tree.invalidate_refresh();
                 // Every directory the row just opened may hold children that
                 // were never read, not only the deepest one.
                 chain
@@ -18485,6 +18488,7 @@ impl SessionService {
                     .filter(|path| !path.is_empty())
                     .collect::<Vec<_>>();
                 tree.restore_navigation_state(directories.clone(), None);
+                tree.invalidate_refresh();
                 let loads = directories
                     .into_iter()
                     .filter(|path| {
@@ -18535,6 +18539,7 @@ impl SessionService {
             let mut expanded = tree.expanded_directory_paths();
             expanded.extend(directories.iter().cloned());
             tree.restore_navigation_state(expanded, None);
+            tree.invalidate_refresh();
             directories
                 .into_iter()
                 .filter(|path| {
@@ -18588,12 +18593,160 @@ impl SessionService {
                         FileIconKind::Style => FileGlyph::Style,
                         FileIconKind::Image | FileIconKind::Svg => FileGlyph::Image,
                         FileIconKind::Json | FileIconKind::Spreadsheet => FileGlyph::Data,
+                        FileIconKind::Excel => FileGlyph::Excel,
+                        FileIconKind::Word => FileGlyph::Word,
+                        FileIconKind::PowerPoint => FileGlyph::PowerPoint,
                         FileIconKind::Archive => FileGlyph::Archive,
                         _ => FileGlyph::Text,
                     },
                 })
                 .collect(),
         );
+    }
+
+    /// Refreshes the workspace root together with every currently expanded
+    /// directory (including compacted-chain tails) so manual refreshes and
+    /// remote `Files` invalidations reconcile additions and deletions inside
+    /// open folders without dropping their contents on bounded root scans.
+    fn refresh_file_tree(&self) {
+        self.files_error.set(None);
+        let generation = self.workbench_generation.get();
+        let service = self.clone();
+        let file_backend = self.file_backend.clone();
+        let agent = self.backend.clone();
+        detach(async move {
+            if !service.workbench_is_current(generation) {
+                return;
+            }
+            let Some(workspace) = service.workspace(&agent).await else {
+                if !service.workbench_is_current(generation) {
+                    return;
+                }
+                service.files_error.set(Some(
+                    copy::text(
+                        "Open a session first; the files belong to its workspace.",
+                        "请先打开一个会话，文件属于它的工作区。",
+                        "請先開啟一個工作階段，檔案屬於它的工作區。",
+                    )
+                    .into(),
+                ));
+                return;
+            };
+            if !service.workbench_is_current(generation) {
+                return;
+            }
+            let refresh_plan = {
+                let mut tree = service.file_tree.borrow_mut();
+                if tree.workspace_id() != Some(&workspace)
+                    || tree.load_state("") != FileTreeLoadState::Loaded
+                {
+                    None
+                } else {
+                    let mut paths = vec![String::new()];
+                    paths.extend(tree.refresh_directory_paths());
+                    let ticket = tree.begin_refresh();
+                    Some((ticket, paths))
+                }
+            };
+            let Some((ticket, paths)) = refresh_plan else {
+                service.load_tree(String::new());
+                return;
+            };
+            let requested_workspace = workspace.clone();
+            let outcome = crate::runtime::handle()
+                .spawn(async move {
+                    use futures_util::StreamExt as _;
+
+                    futures_util::stream::iter(paths)
+                        .map(|path| {
+                            let file_backend = file_backend.clone();
+                            let ws = requested_workspace.clone();
+                            async move {
+                                let max_depth = if path.is_empty() { 1 } else { 4 };
+                                let tree_path = (!path.is_empty()).then(|| path.clone());
+                                let result = match tokio::time::timeout(
+                                    FILE_TREE_LOAD_TIMEOUT,
+                                    file_backend.file_tree(FileTreeRequest {
+                                        workspace_id: ws,
+                                        path: tree_path,
+                                        max_depth: Some(max_depth),
+                                        include_hidden: true,
+                                    }),
+                                )
+                                .await
+                                {
+                                    Ok(result) => result,
+                                    Err(_) => Err(BackendError::failed(
+                                        "file_tree_load_timeout",
+                                        "listing the files took too long",
+                                    )),
+                                };
+                                (path, result)
+                            }
+                        })
+                        .buffer_unordered(4)
+                        .collect::<Vec<_>>()
+                        .await
+                })
+                .await;
+            if !service.workbench_is_current(generation) {
+                return;
+            }
+            let results = match outcome {
+                Ok(results) => results,
+                Err(error) => {
+                    if service.file_tree.borrow().generation() == ticket {
+                        service.files_error.set(Some(
+                            format!("listing the files did not finish: {error}").into(),
+                        ));
+                    }
+                    return;
+                }
+            };
+            let root_result = results
+                .iter()
+                .find(|(path, _)| path.is_empty())
+                .map(|(_, result)| result);
+            if let Some(Err(error)) = root_result {
+                if service.file_tree.borrow().generation() == ticket {
+                    service.files_error.set(Some(error_text(error)));
+                }
+                return;
+            }
+            if root_result.is_none() {
+                return;
+            }
+            let mut entries = Vec::new();
+            let mut loaded_subtrees = Vec::new();
+            let mut failed_subtrees = Vec::new();
+            for (path, result) in results {
+                match result {
+                    Ok(path_entries) => {
+                        if !path.is_empty() {
+                            loaded_subtrees.push(path);
+                        }
+                        entries.extend(path_entries);
+                    }
+                    Err(_) if !path.is_empty() => failed_subtrees.push(path),
+                    Err(_) => {}
+                }
+            }
+            let applied = service
+                .file_tree
+                .borrow_mut()
+                .apply_refresh_entries_with_loaded(
+                    &workspace,
+                    ticket,
+                    entries,
+                    &loaded_subtrees,
+                    &failed_subtrees,
+                );
+            if applied {
+                service.files_tree_stale.set(false);
+                service.publish_file_tree();
+                service.continue_expand_all();
+            }
+        });
     }
 
     fn load_tree(&self, path: String) {
@@ -18784,6 +18937,211 @@ impl SessionService {
                     .map(|space| space.workspace.root_path.clone())
             });
             let path = workspace_file_path(&path, root.as_deref());
+            if vibex_desktop_model::content_preview_kind_for_path(&path)
+                == vibex_desktop_model::ContentPreviewKind::Office
+            {
+                let office_backend: Arc<dyn vibex_backend::OfficeBackend> = service.web.clone();
+                let title = path
+                    .rsplit('/')
+                    .next()
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or(&path)
+                    .to_owned();
+                let quote_service = service.clone();
+                let slot = crate::office_viewer::spawn_mobile_office_controller(
+                    office_backend,
+                    read_workspace,
+                    path,
+                    title.clone(),
+                    run,
+                    Rc::clone(&service.file_read_run),
+                    Rc::clone(&service.alive),
+                    Rc::new(move |snippet| {
+                        let current = quote_service.draft.get_untracked();
+                        let next = if current.trim().is_empty() {
+                            snippet
+                        } else {
+                            format!("{}\n{}", current.trim_end(), snippet)
+                        };
+                        quote_service.draft.set(next);
+                        quote_service.files_open.set(false);
+                    }),
+                );
+                service.files_preview.set(Some(FilePreview {
+                    title,
+                    body: String::new(),
+                    truncated: false,
+                    language: "office".to_owned(),
+                    kind: FilePreviewKindView::Office(slot),
+                    image_uri: None,
+                    line,
+                }));
+                return;
+            }
+            if vibex_desktop_model::content_preview_kind_for_path(&path)
+                == vibex_desktop_model::ContentPreviewKind::Pdf
+            {
+                let pdf_backend: Arc<dyn vibex_backend::PdfBackend> = service.web.clone();
+                let title = path
+                    .rsplit('/')
+                    .next()
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or(&path)
+                    .to_owned();
+                let quote_service = service.clone();
+                let slot = crate::pdf_viewer::spawn_mobile_pdf_controller(
+                    pdf_backend,
+                    read_workspace,
+                    path,
+                    title.clone(),
+                    run,
+                    Rc::clone(&service.file_read_run),
+                    Rc::clone(&service.alive),
+                    Rc::new(move |snippet| {
+                        let current = quote_service.draft.get_untracked();
+                        let next = if current.trim().is_empty() {
+                            snippet
+                        } else {
+                            format!("{}\n{}", current.trim_end(), snippet)
+                        };
+                        quote_service.draft.set(next);
+                        quote_service.files_open.set(false);
+                    }),
+                );
+                service.files_preview.set(Some(FilePreview {
+                    title,
+                    body: String::new(),
+                    truncated: false,
+                    language: "pdf".to_owned(),
+                    kind: FilePreviewKindView::Pdf(slot),
+                    image_uri: None,
+                    line,
+                }));
+                return;
+            }
+            if vibex_desktop_model::content_preview_kind_for_path(&path)
+                == vibex_desktop_model::ContentPreviewKind::DataTable
+            {
+                let data_backend: Arc<dyn vibex_backend::DataBackend> = service.web.clone();
+                let title = path
+                    .rsplit('/')
+                    .next()
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or(&path)
+                    .to_owned();
+                let quote_service = service.clone();
+                let slot = crate::data_viewer::spawn_mobile_data_controller(
+                    data_backend,
+                    read_workspace,
+                    path,
+                    title.clone(),
+                    run,
+                    Rc::clone(&service.file_read_run),
+                    Rc::clone(&service.alive),
+                    Rc::new(move |snippet| {
+                        let current = quote_service.draft.get_untracked();
+                        let next = if current.trim().is_empty() {
+                            snippet
+                        } else {
+                            format!("{}\n{}", current.trim_end(), snippet)
+                        };
+                        quote_service.draft.set(next);
+                        quote_service.files_open.set(false);
+                    }),
+                );
+                service.files_preview.set(Some(FilePreview {
+                    title,
+                    body: String::new(),
+                    truncated: false,
+                    language: "data".to_owned(),
+                    kind: FilePreviewKindView::Data(slot),
+                    image_uri: None,
+                    line,
+                }));
+                return;
+            }
+            if vibex_desktop_model::content_preview_kind_for_path(&path)
+                == vibex_desktop_model::ContentPreviewKind::Archive
+            {
+                let archive_backend: Arc<dyn vibex_backend::ArchiveBackend> = service.web.clone();
+                let title = path
+                    .rsplit('/')
+                    .next()
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or(&path)
+                    .to_owned();
+                let quote_service = service.clone();
+                let slot = crate::archive_viewer::spawn_mobile_archive_controller(
+                    archive_backend,
+                    read_workspace,
+                    path,
+                    title.clone(),
+                    run,
+                    Rc::clone(&service.file_read_run),
+                    Rc::clone(&service.alive),
+                    Rc::new(move |snippet| {
+                        let current = quote_service.draft.get_untracked();
+                        let next = if current.trim().is_empty() {
+                            snippet
+                        } else {
+                            format!("{}\n{}", current.trim_end(), snippet)
+                        };
+                        quote_service.draft.set(next);
+                        quote_service.files_open.set(false);
+                    }),
+                );
+                service.files_preview.set(Some(FilePreview {
+                    title,
+                    body: String::new(),
+                    truncated: false,
+                    language: "archive".to_owned(),
+                    kind: FilePreviewKindView::Archive(slot),
+                    image_uri: None,
+                    line,
+                }));
+                return;
+            }
+            if vibex_desktop_model::content_preview_kind_for_path(&path)
+                == vibex_desktop_model::ContentPreviewKind::MediaExternalOnly
+            {
+                let media_backend: Arc<dyn vibex_backend::MediaBackend> = service.web.clone();
+                let title = path
+                    .rsplit('/')
+                    .next()
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or(&path)
+                    .to_owned();
+                let quote_service = service.clone();
+                let slot = crate::media_viewer::spawn_mobile_media_controller(
+                    media_backend,
+                    read_workspace,
+                    path,
+                    title.clone(),
+                    run,
+                    Rc::clone(&service.file_read_run),
+                    Rc::clone(&service.alive),
+                    Rc::new(move |snippet| {
+                        let current = quote_service.draft.get_untracked();
+                        let next = if current.trim().is_empty() {
+                            snippet
+                        } else {
+                            format!("{}\n{}", current.trim_end(), snippet)
+                        };
+                        quote_service.draft.set(next);
+                        quote_service.files_open.set(false);
+                    }),
+                );
+                service.files_preview.set(Some(FilePreview {
+                    title,
+                    body: String::new(),
+                    truncated: false,
+                    language: "media".to_owned(),
+                    kind: FilePreviewKindView::Media(slot),
+                    image_uri: None,
+                    line,
+                }));
+                return;
+            }
             let cache_key = (workspace.as_str().to_owned(), path.clone());
             if let Some(mut cached) = service
                 .file_preview_cache
@@ -18807,6 +19165,7 @@ impl SessionService {
                             workspace_id: read_workspace,
                             path,
                             max_bytes: Some(512 * 1024),
+                            encoding_override: None,
                         })
                         .await
                 })
@@ -18816,6 +19175,74 @@ impl SessionService {
             }
             match result {
                 Ok(Ok(file)) => {
+                    if file.preview_kind == FilePreviewKind::Binary {
+                        let quote_service = service.clone();
+                        let slot = crate::hex_viewer::spawn_mobile_hex_controller(
+                            Arc::clone(&service.file_backend),
+                            workspace,
+                            file.path.clone(),
+                            file.name.clone(),
+                            run,
+                            Rc::clone(&service.file_read_run),
+                            Rc::clone(&service.alive),
+                            Rc::new(move |anchor: String| {
+                                let existing = quote_service.draft.get_untracked();
+                                let next = if existing.trim().is_empty() {
+                                    format!("{anchor} ")
+                                } else {
+                                    format!("{existing}\n{anchor} ")
+                                };
+                                quote_service.draft.set(next);
+                                quote_service.files_open.set(false);
+                            }),
+                        );
+                        service.files_preview.set(Some(FilePreview {
+                            title: file.name,
+                            body: String::new(),
+                            truncated: false,
+                            language: "hex".to_owned(),
+                            kind: FilePreviewKindView::Hex(slot),
+                            image_uri: None,
+                            line,
+                        }));
+                        return;
+                    }
+                    if file.preview_kind == FilePreviewKind::Text
+                        && (file.size_bytes > vibex_core::LARGE_TEXT_STREAM_THRESHOLD_BYTES
+                            || file.truncated)
+                    {
+                        let quote_service = service.clone();
+                        let slot = crate::log_stream_viewer::spawn_mobile_log_stream_controller(
+                            Arc::clone(&service.file_backend),
+                            workspace,
+                            file.path.clone(),
+                            file.name.clone(),
+                            line,
+                            run,
+                            Rc::clone(&service.file_read_run),
+                            Rc::clone(&service.alive),
+                            Rc::new(move |anchor: String| {
+                                let existing = quote_service.draft.get_untracked();
+                                let next = if existing.trim().is_empty() {
+                                    format!("{anchor} ")
+                                } else {
+                                    format!("{existing}\n{anchor} ")
+                                };
+                                quote_service.draft.set(next);
+                                quote_service.files_open.set(false);
+                            }),
+                        );
+                        service.files_preview.set(Some(FilePreview {
+                            title: file.name,
+                            body: String::new(),
+                            truncated: false,
+                            language: "log".to_owned(),
+                            kind: FilePreviewKindView::LogStream(slot),
+                            image_uri: None,
+                            line,
+                        }));
+                        return;
+                    }
                     let kind = match file.preview_kind {
                         FilePreviewKind::Markdown => FilePreviewKindView::Markdown,
                         FilePreviewKind::Image => FilePreviewKindView::Image,
@@ -23194,6 +23621,11 @@ fn image_mime(name: &str) -> &'static str {
         "gif" => "image/gif",
         "webp" => "image/webp",
         "svg" => "image/svg+xml",
+        "avif" => "image/avif",
+        "heic" | "heif" => "image/heic",
+        "bmp" => "image/bmp",
+        "ico" => "image/x-icon",
+        "tif" | "tiff" => "image/tiff",
         _ => "image/jpeg",
     }
 }
@@ -29815,6 +30247,348 @@ mod terminal_lifecycle_tests {
         let config = EngineConfig::new(Root::of::<FileTreeExpansionFlowView>());
         let mut app = Headless::start(config).unwrap();
         app.wait_for("file-tree-flow-ok").unwrap();
+    }
+
+    struct MutableBoundedFileTreeBackend {
+        workspace_id: vibex_core::WorkspaceId,
+        entries: std::sync::Mutex<Vec<(String, vibex_core::FileEntryKind, bool)>>,
+    }
+
+    impl MutableBoundedFileTreeBackend {
+        fn list(&self, request: &vibex_core::FileTreeRequest) -> Vec<vibex_core::FileTreeEntry> {
+            let base = request
+                .path
+                .as_deref()
+                .unwrap_or("")
+                .trim_matches('/')
+                .to_owned();
+            let max_depth = request.max_depth.unwrap_or(2) as usize;
+            let prefix = if base.is_empty() {
+                String::new()
+            } else {
+                format!("{base}/")
+            };
+            self.entries
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|(path, kind, ignored)| {
+                    // Simulate a bounded remote root listing that omits
+                    // children of ignored directories (`target/*`) until those
+                    // directories are requested directly.
+                    if base.is_empty() && *ignored && path.contains('/') {
+                        return None;
+                    }
+                    let rel = if prefix.is_empty() {
+                        path.as_str()
+                    } else {
+                        path.strip_prefix(&prefix)?
+                    };
+                    if rel.is_empty() {
+                        return None;
+                    }
+                    if rel.matches('/').count() > max_depth {
+                        return None;
+                    }
+                    let name = path.rsplit('/').next().unwrap_or(path).to_owned();
+                    let parent_path = path.rsplit_once('/').map(|(parent, _)| parent.to_owned());
+                    Some(vibex_core::FileTreeEntry {
+                        workspace_id: self.workspace_id.clone(),
+                        path: path.clone(),
+                        name: name.clone(),
+                        kind: *kind,
+                        parent_path,
+                        size_bytes: None,
+                        modified_at_ms: None,
+                        ignored: *ignored,
+                        hidden: name.starts_with('.'),
+                    })
+                })
+                .collect()
+        }
+    }
+
+    impl vibex_backend::FileBackend for MutableBoundedFileTreeBackend {
+        fn file_tree(
+            &self,
+            request: vibex_core::FileTreeRequest,
+        ) -> vibex_backend::BackendFuture<'_, Vec<vibex_core::FileTreeEntry>> {
+            let entries = self.list(&request);
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                Ok(entries)
+            })
+        }
+
+        fn search_files(
+            &self,
+            _request: vibex_core::FileSearchRequest,
+        ) -> vibex_backend::BackendFuture<'_, Vec<vibex_core::FileSearchResult>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn read_file(
+            &self,
+            _request: vibex_core::FileReadRequest,
+        ) -> vibex_backend::BackendFuture<'_, vibex_core::FileReadResponse> {
+            Box::pin(async {
+                Err(vibex_backend::BackendError::failed(
+                    "not_implemented",
+                    "unused in file tree refresh test",
+                ))
+            })
+        }
+
+        fn read_file_bytes(
+            &self,
+            _workspace_id: vibex_core::WorkspaceId,
+            _path: String,
+            _max_bytes: usize,
+        ) -> vibex_backend::BackendFuture<'_, Vec<u8>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn write_file(
+            &self,
+            _request: vibex_backend::MutationRequest<vibex_core::FileWriteRequest>,
+        ) -> vibex_backend::BackendFuture<'_, vibex_core::FileReadResponse> {
+            Box::pin(async {
+                Err(vibex_backend::BackendError::failed(
+                    "not_implemented",
+                    "unused in file tree refresh test",
+                ))
+            })
+        }
+
+        fn create_directory(
+            &self,
+            _request: vibex_backend::MutationRequest<vibex_core::FileMutationRequest>,
+        ) -> vibex_backend::BackendFuture<'_, vibex_core::FileTreeEntry> {
+            Box::pin(async {
+                Err(vibex_backend::BackendError::failed(
+                    "not_implemented",
+                    "unused in file tree refresh test",
+                ))
+            })
+        }
+
+        fn copy_path(
+            &self,
+            _request: vibex_backend::MutationRequest<vibex_core::FileMutationRequest>,
+        ) -> vibex_backend::BackendFuture<'_, vibex_core::FileTreeEntry> {
+            Box::pin(async {
+                Err(vibex_backend::BackendError::failed(
+                    "not_implemented",
+                    "unused in file tree refresh test",
+                ))
+            })
+        }
+
+        fn rename_path(
+            &self,
+            _request: vibex_backend::MutationRequest<vibex_core::FileMutationRequest>,
+        ) -> vibex_backend::BackendFuture<'_, vibex_core::FileTreeEntry> {
+            Box::pin(async {
+                Err(vibex_backend::BackendError::failed(
+                    "not_implemented",
+                    "unused in file tree refresh test",
+                ))
+            })
+        }
+
+        fn delete_path(
+            &self,
+            _request: vibex_backend::MutationRequest<vibex_core::FileMutationRequest>,
+        ) -> vibex_backend::BackendFuture<'_, ()> {
+            Box::pin(async {
+                Err(vibex_backend::BackendError::failed(
+                    "not_implemented",
+                    "unused in file tree refresh test",
+                ))
+            })
+        }
+    }
+
+    #[component]
+    fn FileTreeRefreshFlowView() -> impl IntoElement {
+        use vibex_core::FileEntryKind::{Directory, File};
+
+        let workspace_id = vibex_core::WorkspaceId::new();
+        let backend = Arc::new(MutableBoundedFileTreeBackend {
+            workspace_id: workspace_id.clone(),
+            entries: std::sync::Mutex::new(vec![
+                ("target".into(), Directory, true),
+                ("target/old.bin".into(), File, true),
+                ("packaging".into(), Directory, false),
+                ("packaging/aur".into(), Directory, false),
+                ("packaging/aur/vibex-bin".into(), Directory, false),
+                ("packaging/aur/vibex-bin/PKGBUILD".into(), File, false),
+                ("packaging/aur/vibex-bin/stale.txt".into(), File, false),
+            ]),
+        });
+        let mut service = SessionService::build_unstarted(
+            &test_bundle(),
+            Rc::new(|| {}),
+            Rc::new(|| {}),
+            Rc::new(|| {}),
+            Rc::new(|_| {}),
+            Rc::new(|_| {}),
+            Rc::new(|_| {}),
+        )
+        .unwrap();
+        service.file_backend = backend.clone();
+        service
+            .active
+            .set(Some(vibex_core::VibexSessionId::new().as_str().to_owned()));
+        *service.files_workspace.borrow_mut() = Some(workspace_id);
+        let status = signal("loading".to_owned());
+        let flow = service.clone();
+        spawn(async move {
+            flow.open_files();
+            for _ in 0..50 {
+                timer(Duration::from_millis(20)).await;
+                if flow
+                    .files_entries
+                    .with_untracked(|rows| rows.iter().any(|r| r.path == "target"))
+                {
+                    break;
+                }
+            }
+
+            // Expand both the ignored depth-1 folder and the compacted chain.
+            flow.toggle_directory("target");
+            flow.toggle_directory("packaging/aur");
+            for _ in 0..80 {
+                timer(Duration::from_millis(20)).await;
+                let ready = flow.files_entries.with_untracked(|rows| {
+                    rows.iter().any(|r| r.path == "target/old.bin")
+                        && rows
+                            .iter()
+                            .any(|r| r.path == "packaging/aur/vibex-bin/PKGBUILD")
+                        && rows
+                            .iter()
+                            .any(|r| r.path == "packaging/aur/vibex-bin/stale.txt")
+                        && rows.iter().all(|r| !r.loading)
+                });
+                if ready {
+                    break;
+                }
+            }
+
+            // Mutate remote files inside already-expanded folders and tap Refresh.
+            {
+                let mut entries = backend.entries.lock().unwrap();
+                entries.retain(|(path, _, _)| {
+                    path != "target/old.bin" && path != "packaging/aur/vibex-bin/stale.txt"
+                });
+                entries.push(("target/new.bin".into(), File, true));
+                entries.push(("packaging/aur/vibex-bin/added.txt".into(), File, false));
+            }
+            flow.force_refresh_files();
+            for _ in 0..80 {
+                timer(Duration::from_millis(20)).await;
+                let updated = flow.files_entries.with_untracked(|rows| {
+                    rows.iter().any(|r| r.path == "target/new.bin")
+                        && !rows.iter().any(|r| r.path == "target/old.bin")
+                        && rows
+                            .iter()
+                            .any(|r| r.path == "packaging/aur/vibex-bin/added.txt")
+                        && !rows
+                            .iter()
+                            .any(|r| r.path == "packaging/aur/vibex-bin/stale.txt")
+                });
+                if updated {
+                    break;
+                }
+            }
+            let rows = flow.files_entries.get_untracked();
+            assert!(rows.iter().any(|r| r.path == "target/new.bin"));
+            assert!(!rows.iter().any(|r| r.path == "target/old.bin"));
+            assert!(
+                rows.iter()
+                    .any(|r| r.path == "packaging/aur/vibex-bin/PKGBUILD")
+            );
+            assert!(
+                rows.iter()
+                    .any(|r| r.path == "packaging/aur/vibex-bin/added.txt")
+            );
+            assert!(
+                !rows
+                    .iter()
+                    .any(|r| r.path == "packaging/aur/vibex-bin/stale.txt")
+            );
+
+            // A live Files projection invalidation while Files is open must
+            // also refresh expanded subtrees.
+            backend
+                .entries
+                .lock()
+                .unwrap()
+                .push(("target/live.bin".into(), File, true));
+            flow.apply_event(BackendEvent::ProjectionInvalidated(
+                BackendProjection::Files,
+            ));
+            for _ in 0..80 {
+                timer(Duration::from_millis(20)).await;
+                if flow
+                    .files_entries
+                    .with_untracked(|rows| rows.iter().any(|r| r.path == "target/live.bin"))
+                {
+                    break;
+                }
+            }
+            assert!(
+                flow.files_entries
+                    .get_untracked()
+                    .iter()
+                    .any(|r| r.path == "target/live.bin")
+            );
+
+            // Collapse `target`, refresh (bounded root omits `target/*`), then
+            // re-expand `target` and verify it reloads instead of opening empty.
+            flow.toggle_directory("target");
+            flow.force_refresh_files();
+            for _ in 0..80 {
+                timer(Duration::from_millis(20)).await;
+                if flow.file_tree.borrow().load_state("target")
+                    == vibex_desktop_model::FileTreeLoadState::Unloaded
+                {
+                    break;
+                }
+            }
+            assert_eq!(
+                flow.file_tree.borrow().load_state("target"),
+                vibex_desktop_model::FileTreeLoadState::Unloaded
+            );
+            flow.toggle_directory("target");
+            for _ in 0..80 {
+                timer(Duration::from_millis(20)).await;
+                if flow
+                    .files_entries
+                    .with_untracked(|rows| rows.iter().any(|r| r.path == "target/live.bin"))
+                {
+                    break;
+                }
+            }
+            assert!(
+                flow.files_entries
+                    .get_untracked()
+                    .iter()
+                    .any(|r| r.path == "target/live.bin")
+            );
+
+            flow.shutdown();
+            status.set("file-tree-refresh-ok".to_owned());
+        });
+
+        view().child(text(move || status.get()))
+    }
+
+    #[test]
+    fn file_tree_refresh_reconciles_expanded_subtrees_and_resets_collapsed_load_state() {
+        let config = EngineConfig::new(Root::of::<FileTreeRefreshFlowView>());
+        let mut app = Headless::start(config).unwrap();
+        app.wait_for("file-tree-refresh-ok").unwrap();
     }
 
     #[component]
